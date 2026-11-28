@@ -40,6 +40,9 @@
       <a class="nav-link active" href="#overview" aria-current="page">
         <svg class="icon"><use href="#i-grid"></use></svg><span>车队总览</span>
       </a>
+      <a class="nav-link" href="#operations">
+        <svg class="icon"><use href="#i-layers"></use></svg><span>运营监控</span>
+      </a>
       <a class="nav-link" href="#history">
         <svg class="icon"><use href="#i-route"></use></svg><span>轨迹回放</span>
       </a>
@@ -98,6 +101,7 @@
           <div><h2 id="map-title">车辆位置</h2><p id="map-subtitle">GPS 坐标视图</p></div>
           <div class="map-header-actions">
             <span class="panel-tag" id="map-mode"><svg class="icon"><use href="#i-layers"></use></svg>实时定位</span>
+            <button type="button" class="button neutral" id="follow-vehicle" aria-pressed="false" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>跟随车辆</button>
             <button type="button" class="button neutral" id="go-live" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>返回实时定位</button>
           </div>
         </header>
@@ -146,6 +150,28 @@
       </section>
     </div>
 
+    <section class="panel operations-panel" id="operations" aria-labelledby="operations-title">
+      <header class="panel-header">
+        <div>
+          <h2 id="operations-title">运营监控</h2>
+          <p id="operations-status" role="status">正在读取运营数据</p>
+        </div>
+        <label class="operations-filter">查看范围<select id="operations-vehicle"><option value="">全部车辆</option></select></label>
+      </header>
+      <div class="operations-grid" id="operations-grid" hidden>
+        <section aria-labelledby="quality-title"><h3 id="quality-title">GPS 数据质量</h3><div id="operations-quality"></div></section>
+        <section aria-labelledby="alerts-title"><h3 id="alerts-title">告警与车辆健康</h3><div id="operations-alerts"></div></section>
+        <section aria-labelledby="zones-title"><h3 id="zones-title">围栏与路线</h3><div id="operations-zones"></div></section>
+        <section aria-labelledby="trips-title"><h3 id="trips-title">行程与停车</h3><div id="operations-trips"></div></section>
+        <section aria-labelledby="efficiency-title">
+          <h3 id="efficiency-title">运营效率</h3>
+          <label class="operations-filter operations-period" id="operations-period-label" hidden>统计日期<select id="operations-period"><option value="">全部可用日期</option></select></label>
+          <div id="operations-efficiency"></div>
+        </section>
+        <section aria-labelledby="risk-title"><h3 id="risk-title">车辆风险</h3><div id="operations-risk"></div></section>
+      </div>
+    </section>
+
     <section class="panel history-panel" id="history" aria-labelledby="history-title">
       <header class="panel-header">
         <div><h2 id="history-title">历史轨迹与回放</h2><p id="history-description">选择车辆和时间范围，查看 GPS 采样点。</p></div>
@@ -155,6 +181,7 @@
           <label>车辆<select id="history-vehicle" aria-label="回放车辆"><option value="">暂无车辆</option></select></label>
           <label>开始时间<input id="history-start" type="datetime-local"></label>
           <label>结束时间<input id="history-end" type="datetime-local"></label>
+          <label class="history-trust"><input id="history-trusted" type="checkbox" checked>仅显示可信采样点</label>
           <button type="submit" id="load-track" class="button primary">载入轨迹</button>
         </form>
         <p id="track-notice" class="track-notice" role="status" hidden></p>

@@ -80,15 +80,10 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
             return
 
         # Allow read-only FleetGuard APIs.
-        is_fleet_api = path == "/api/fleet"
-
-        is_track_api = bool(re.fullmatch(
-            r"/api/vehicles/[^/]+/track",
-            path,
-        ))
-
-        if is_fleet_api or is_track_api:
-
+        expected_key = {"/api/fleet": "vehicles", "/api/intelligence": "quality"}.get(path)
+        if re.fullmatch(r"/api/vehicles/[^/]+/track", path):
+            expected_key = "points"
+        if expected_key:
             remote_url = CLOUD_URL + path
 
             if target.query:
@@ -106,11 +101,6 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
                     request, timeout=8
                 ) as response:
                     data = json.load(response)
-
-                expected_key = (
-                    "vehicles" if is_fleet_api
-                    else "points"
-                )
 
                 if (
                     not isinstance(data, dict)

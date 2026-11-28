@@ -164,9 +164,10 @@ class LogSource:
             or len(files) != len(self._files)
             or any(data is not self._files.get(name) for name, data in files.items())
         ):
-            events = (event for data in files.values() for event in data.events)
+            events = tuple(event for data in files.values() for event in data.events)
             self._snapshot = {
                 **index_events(events),
+                "orderedEvents": events,
                 "rejectedRecords": sum(data.rejected for data in files.values()),
                 "skippedFiles": skipped,
             }

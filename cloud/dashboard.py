@@ -70,9 +70,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "application/json",
             )
 
-        # Only expose the existing read-only FleetGuard APIs.
+        # Expose only the read-only FleetGuard APIs.
         is_read_api = (
-            path == "/api/fleet"
+            path in {"/api/fleet", "/api/intelligence"}
             or re.fullmatch(
                 r"/api/vehicles/[^/]+/track",
                 path,

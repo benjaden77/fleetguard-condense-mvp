@@ -6,10 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from fleetguard.dashboard import DashboardIntelligence, public_point
 from fleetguard.demo import DemoSource
 from fleetguard.live_ingest import MAX_REQUEST_BYTES, LiveIngest, timestamp_now
 from fleetguard.log_source import LogSource
-from fleetguard.telemetry import latest_vehicles, parse_timestamp
+from fleetguard.settings import intelligence_options
+from fleetguard.telemetry import parse_timestamp
 
 
 PUBLIC = Path(__file__).resolve().parent / "public"
@@ -21,6 +23,8 @@ ASSETS = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
 
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+
+    "/intelligence.js": ("intelligence.js", "text/javascript; charset=utf-8"),
 
     "/gps-map.js": ("gps-map.js", "text/javascript; charset=utf-8"),
 
@@ -37,10 +41,6 @@ ASSETS = {
     ),
 }
 TRACK_ROUTE = re.compile(r"/api/vehicles/([^/]+)/track")
-
-
-def public_point(point):
-    return {key: value for key, value in point.items() if key != "deviceId"}
 
 
 class RequestError(ValueError):
@@ -96,7 +96,7 @@ class FleetHandler(BaseHTTPRequestHandler):
         if url.path == "/api/fleet":
             snapshot = self.server.source.snapshot()
             now = time.time()
-            quality = {key: value for key, value in snapshot.items() if key != "tracks"}
+            quality = {key: value for key, value in snapshot.items() if key not in {"tracks", "orderedEvents"}}
             metadata = self.server.ingest.metadata() if self.server.ingest else {}
             return self.send_json(200, {
                 "mode": self.server.mode,
@@ -105,8 +105,11 @@ class FleetHandler(BaseHTTPRequestHandler):
                 "staleMs": self.server.stale_ms,
                 **quality,
                 **metadata,
-                "vehicles": [public_point(point) for point in latest_vehicles(snapshot["tracks"], now, self.server.stale_ms)],
+                "vehicles": self.server.intelligence.fleet(snapshot, now, self.server.stale_ms),
             })
+
+        if url.path == "/api/intelligence":
+            return self.send_json(200, self.server.intelligence.snapshot(self.server.source.snapshot(), time.time()))
 
         if track_route := TRACK_ROUTE.fullmatch(url.path):
             return self.send_track(track_route.group(1), url.query)
@@ -137,9 +140,12 @@ class FleetHandler(BaseHTTPRequestHandler):
         if start > end:
             raise RequestError(400, "请提供有效且依序排列的 ISO 8601 起止时间")
 
-        points = self.server.source.snapshot()["tracks"].get(vehicle_id)
+        snapshot = self.server.source.snapshot()
+        points = snapshot["tracks"].get(vehicle_id)
         if not points:
             return self.send_json(404, {"error": "未找到车辆"})
+        if params.get("trusted") == ["1"]:
+            points = self.server.intelligence.track(snapshot, vehicle_id, time.time())
         in_range = [public_point(point) for point in points if start <= parse_timestamp(point["timestamp"]) <= end]
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
@@ -209,10 +215,12 @@ class FleetHandler(BaseHTTPRequestHandler):
 
 
 class FleetServer(ThreadingHTTPServer):
-    def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000, ingest_token=None):
+    def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000,
+                 ingest_token=None, rule_config=None):
         self.mode = mode
         self.refresh_ms = refresh_ms
         self.stale_ms = stale_ms
+        self.intelligence = DashboardIntelligence(intelligence_options(rule_config, offline_seconds=stale_ms / 1000))
         self.ingest = LiveIngest(log_dir, ingest_token) if mode == "live" else None
         self.source = DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms)
         super().__init__(("127.0.0.1", port), FleetHandler)
@@ -247,6 +255,7 @@ def main():
         refresh_ms=integer_setting("FLEET_REFRESH_MS", 3000, 200, 60000),
         stale_ms=integer_setting("FLEET_STALE_MS", 30000, 1000, 86400000),
         ingest_token=token,
+        rule_config=os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON"),
     ) as app:
         print(f"FleetGuard ({mode}): http://127.0.0.1:{app.server_port}", flush=True)
         if mode != "demo":

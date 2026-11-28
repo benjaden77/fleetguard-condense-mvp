@@ -1,4 +1,26 @@
-## FleetGuard V1.0 Baseline
+# FleetGuard
+
+## P0 运营看板
+
+使用 Python 3.12 或更新版本，从仓库根目录启动本地演示。
+
+~~~sh
+python server.py
+~~~
+
+打开 <http://127.0.0.1:3000/> 即可查看合成车队。地图保留 Leaflet 实时定位、车辆筛选和轨迹回放。运营监控提供可信度、告警、围栏、自动行程和停靠、UTC 日统计、可用的燃油估计及可解释风险排名。真实遥测可沿用下方 Condense 链路。
+
+- [版本及各阶段内容](docs/P0-VERSIONS.md)
+- [遥测字段审计](docs/TELEMETRY-AUDIT.md)
+- [Condense P0 隔离配置](docs/CONDENSE-P0.md)
+
+| GET 路径 | 内容 |
+| --- | --- |
+| /api/fleet | 原有车辆摘要，位置字段使用最新可信定位，并提供定位时间与质量 |
+| /api/vehicles/<车辆编号>/track | 向现有客户端提供相同轨迹数据。加 trusted=1 查询可信定位 |
+| /api/intelligence | 质量统计、告警、区域、行程、运营统计与风险 |
+
+## V1.0 已验证的数据链路
 
 FleetGuard 是面向车队管理人员和调度人员的实时车队追踪与运营管理系统，对应 CONFIGURE 2026 的 Fleet Management and Tracking 赛题。
 
@@ -74,7 +96,7 @@ python cloud_view.py
 ### 当前限制
 
 - 当前使用合成车辆遥测数据。
-- 地图采用 GPS 坐标网格，尚未集成真实道路底图。
+- Leaflet 道路底图需要访问地图瓦片服务。连接不可用时使用原有 GPS 网格。
 - 容器内历史记录尚未配置持久化存储。
 - 尚未完成大规模压力测试。
 - ETA、路径优化及智能派遣功能仍处于规划阶段。
