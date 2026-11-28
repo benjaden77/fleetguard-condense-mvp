@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from .telemetry import index_events, normalize_event
+from .telemetry import SENSOR_FIELDS, index_events, normalize_event
 
 
 _MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -43,13 +43,17 @@ def _simulator_record(block, header_vehicle):
     ignition = _SIM_IGNITION.search(body)
     record = {
         "asset_id": asset_id,
+        "device_id": _string_field(body, "device_id"),
         "make_model": _string_field(body, "make_model"),
         "timestamp": _string_field(body, "timestamp"),
         "speed_kmh": _number_field(body, "speed_kmh"),
         "heading_deg": _number_field(body, "heading_deg"),
         "ignition_on": ignition[1] == "true" if ignition else None,
-        "gps": {key: _number_field(gps, key) for key in ("latitude", "longitude", "accuracy_m")},
+        "gps": {key: _number_field(gps, key) for key in ("latitude", "longitude", "accuracy_m", "altitude_m")},
     }
+    for key in SENSOR_FIELDS:
+        if (reading := _number_field(body, key)) is not None:
+            record[key] = reading
     for key in ("event_type", "schema_version"):
         value = _string_field(body, key)
         if value is not None:

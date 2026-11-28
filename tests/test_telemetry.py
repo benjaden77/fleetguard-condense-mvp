@@ -16,6 +16,8 @@ _SIMULATOR_EVENT = """[2026-01-01 12:00:01] Telemetry generated for DEMO_01: {
   timestamp: '2026-01-01T12:00:01.123Z',
   speed_kmh: 12,
   heading_deg: 77,
+  engine_rpm: 560,
+  fuel_consumption_lph: 0.8,
   ignition_on: true,
   gps: { latitude: 11.88, longitude: 75.75, accuracy_m: 3 }
 }
@@ -53,6 +55,8 @@ class TelemetryTests(unittest.TestCase):
         latest, = latest_vehicles(snapshot["tracks"], parse_timestamp("2026-01-01T12:01:00Z"), 30_000)
         self.assertEqual(latest["speedKmh"], 13)
         self.assertEqual(latest["accuracyM"], 3)
+        self.assertEqual(latest["engineRpm"], 560)
+        self.assertEqual(latest["fuelConsumptionLph"], 0.8)
         self.assertTrue(latest["stale"])
 
         timestamp = "2026-01-01T12:01:01Z"
@@ -82,6 +86,28 @@ class TelemetryTests(unittest.TestCase):
         self.assertIsNone(normalize_event({**record, "latitude": False}))
         self.assertIsNone(normalize_event({**record, "timestamp": "2026-02-30T12:00:00Z"}))
         self.assertIsNone(normalize_event({**record, "timestamp": "2026-02-28T12:00:00+00:99"}))
+
+    def test_optional_sensor_fields_survive_canonical_round_trip(self):
+        event = normalize_event({
+            "schema_version": "1.0",
+            "asset_id": "TRUCK_01",
+            "device_id": "DEV_01",
+            "timestamp": "2026-01-01T12:00:00.000Z",
+            "gps": {"latitude": 1.2, "longitude": 3.4, "altitude_m": -5},
+            "fuel_consumption_lph": 0,
+            "odometer_km": 12.4,
+            "engine_temp_c": 96.5,
+            "fuel_level_pct": 105,
+            "tyre_pressure_front_psi": False,
+        })
+        self.assertEqual(event["deviceId"], "DEV_01")
+        self.assertEqual(event["altitudeM"], -5)
+        self.assertEqual(event["fuelConsumptionLph"], 0)
+        self.assertEqual(event["odometerKm"], 12.4)
+        self.assertEqual(event["engineTempC"], 96.5)
+        self.assertNotIn("fuelLevelPct", event)
+        self.assertNotIn("tyrePressureFrontPsi", event)
+        self.assertEqual(normalize_event(event), event)
 
     def test_demo_has_all_three_vehicle_states_a_stale_vehicle_and_replay_points(self):
         instant = parse_timestamp("2026-01-01T12:00:00Z")

@@ -14,6 +14,24 @@ _INVALID_ID = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 _INVALID_UNICODE = re.compile(r"[\ud800-\udfff]")
 
 
+# Source names describe the units used by the simulator and the canonical event.
+SENSOR_FIELDS = {
+    "altitude_m": ("altitudeM", -12000, 100000),
+    "odometer_km": ("odometerKm", 0, None),
+    "trip_distance_km": ("tripDistanceKm", 0, None),
+    "engine_rpm": ("engineRpm", 0, None),
+    "engine_temp_c": ("engineTempC", -100, 300),
+    "coolant_temp_c": ("coolantTempC", -100, 300),
+    "throttle_position_pct": ("throttlePositionPct", 0, 100),
+    "fuel_level_pct": ("fuelLevelPct", 0, 100),
+    "fuel_consumption_lph": ("fuelConsumptionLph", 0, None),
+    "battery_voltage": ("batteryVoltage", 0, None),
+    "tyre_pressure_front_psi": ("tyrePressureFrontPsi", 0, None),
+    "tyre_pressure_rear_psi": ("tyrePressureRearPsi", 0, None),
+    "ambient_temp_c": ("ambientTempC", -100, 100),
+}
+
+
 def parse_timestamp(value):
     """Return seconds since the Unix epoch for a timestamp with an explicit offset."""
     if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
@@ -85,7 +103,7 @@ def normalize_event(record):
     except ValueError:
         return None
 
-    return {
+    event = {
         "vehicleId": vehicle_id,
         "vehicleName": vehicle_name,
         "timestamp": timestamp,
@@ -96,6 +114,19 @@ def normalize_event(record):
         "accuracyM": accuracy if _finite_number(accuracy) and accuracy >= 0 else None,
         "headingDeg": heading % 360 if _finite_number(heading) and 0 <= heading <= 360 else None,
     }
+    device_id = _coalesce(record.get("deviceId"), record.get("device_id"))
+    if isinstance(device_id, str) and len(device_id) <= 128 and not _INVALID_ID.search(device_id):
+        if device_id := device_id.strip():
+            event["deviceId"] = device_id
+
+    for source, (target, minimum, maximum) in SENSOR_FIELDS.items():
+        reading = _coalesce(record.get(target), record.get(source))
+        if source == "altitude_m":
+            reading = _coalesce(reading, gps.get(source))
+        if _finite_number(reading) and minimum <= reading and (maximum is None or reading <= maximum):
+            event[target] = reading
+    return event
+
 
 
 def _vehicle_status(event):

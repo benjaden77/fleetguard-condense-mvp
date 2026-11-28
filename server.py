@@ -39,6 +39,10 @@ ASSETS = {
 TRACK_ROUTE = re.compile(r"/api/vehicles/([^/]+)/track")
 
 
+def public_point(point):
+    return {key: value for key, value in point.items() if key != "deviceId"}
+
+
 class RequestError(ValueError):
     def __init__(self, status, message):
         super().__init__(message)
@@ -101,7 +105,7 @@ class FleetHandler(BaseHTTPRequestHandler):
                 "staleMs": self.server.stale_ms,
                 **quality,
                 **metadata,
-                "vehicles": latest_vehicles(snapshot["tracks"], now, self.server.stale_ms),
+                "vehicles": [public_point(point) for point in latest_vehicles(snapshot["tracks"], now, self.server.stale_ms)],
             })
 
         if track_route := TRACK_ROUTE.fullmatch(url.path):
@@ -136,7 +140,7 @@ class FleetHandler(BaseHTTPRequestHandler):
         points = self.server.source.snapshot()["tracks"].get(vehicle_id)
         if not points:
             return self.send_json(404, {"error": "未找到车辆"})
-        in_range = [point for point in points if start <= parse_timestamp(point["timestamp"]) <= end]
+        in_range = [public_point(point) for point in points if start <= parse_timestamp(point["timestamp"]) <= end]
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
     def post_route(self, url):
