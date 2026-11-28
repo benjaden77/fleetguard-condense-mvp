@@ -79,3 +79,12 @@ class QualityEngineTests(unittest.TestCase):
         engine = QualityEngine()
         self.assertTrue(engine.observe(first)["trusted"])
         self.assertTrue(engine.observe(second)["trusted"])
+
+    def test_gps_must_agree_with_nonzero_reported_speed_when_accuracy_allows(self):
+        engine = QualityEngine()
+        first = observation(0, speedKmh=25)
+        engine.observe(first)
+        result = engine.observe(observation(2, latitude=11.90085, speedKmh=25))
+        self.assertFalse(result["trusted"])
+        self.assertEqual(result["reasons"], ["reported_speed_travel_conflict"])
+        self.assertEqual(result["lastTrusted"]["timestamp"], first["timestamp"])

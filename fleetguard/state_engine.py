@@ -13,6 +13,7 @@ class StateConfig:
     overspeed_kmh: float = 90.0
     overspeed_seconds: float = 10.0
     prolonged_idle_seconds: float = 300.0
+    prolonged_parking_seconds: float = 1800.0
     unexpected_stop_seconds: float = 60.0
     harsh_acceleration_mps2: float = 3.0
     harsh_braking_mps2: float = 3.5
@@ -189,6 +190,16 @@ class StateEngine:
         )
 
         stopped = speed is not None and speed <= self.config.idle_speed_kmh
+        parked = None
+        if ignition is True or (speed is not None and not stopped):
+            parked = False
+        elif ignition is False and stopped:
+            parked = True
+        self._rule(
+            vehicle_id, vehicle, "prolonged_parking", when, "warning", parked,
+            self.config.prolonged_parking_seconds, {"ignition": ignition, "speedKmh": speed}, events,
+        )
+
         if stopped and continuous and vehicle.status == "moving":
             vehicle.stop_after_motion = True
         if status == "moving" or event.get("plannedStop") is True:

@@ -14,6 +14,7 @@ class QualityConfig:
     jump_margin_m: float = 15.0
     stationary_speed_kmh: float = 2.0
     stationary_travel_m: float = 25.0
+    reported_speed_margin_kmh: float = 40.0
     max_sample_gap_seconds: float = 15.0
     frozen_radius_m: float = 3.0
     frozen_seconds: float = 15.0
@@ -116,14 +117,20 @@ class QualityEngine:
         if minimum_travel > possible_travel + self.config.jump_margin_m:
             reasons.append(("impossible_gps_jump", 70))
             return
-        if elapsed <= self.config.max_sample_gap_seconds and minimum_travel > self.config.stationary_travel_m:
-            current_speed = event.get("speedKmh")
-            previous_speed = last.get("speedKmh")
-            if (
-                current_speed is not None and previous_speed is not None
-                and max(current_speed, previous_speed) <= self.config.stationary_speed_kmh
-            ):
+        if elapsed > self.config.max_sample_gap_seconds:
+            return
+        current_speed = event.get("speedKmh")
+        previous_speed = last.get("speedKmh")
+        if current_speed is None or previous_speed is None:
+            return
+        reported_speed = max(current_speed, previous_speed)
+        if reported_speed <= self.config.stationary_speed_kmh:
+            if minimum_travel > self.config.stationary_travel_m:
                 reasons.append(("stationary_travel_conflict", 50))
+            return
+        reported_travel = elapsed * (reported_speed + self.config.reported_speed_margin_kmh) / 3.6
+        if minimum_travel > reported_travel + self.config.jump_margin_m:
+            reasons.append(("reported_speed_travel_conflict", 50))
 
     def _check_samples(self, vehicle, event, when, reasons):
         if vehicle.previous is not None:

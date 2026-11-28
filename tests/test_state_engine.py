@@ -102,3 +102,13 @@ class StateEngineTests(unittest.TestCase):
         engine.observe(event(2, speed=0.5), _TRUSTED)
         result, = engine.observe(event(3, speed=0.5), _TRUSTED)
         self.assertEqual(result["type"], "prolonged_idle")
+
+    def test_parking_reported_from_first_sample_can_start_and_resolve(self):
+        engine = StateEngine(StateConfig(prolonged_parking_seconds=3))
+        engine.observe(event(0, ignition=False), _TRUSTED)
+        self.assertEqual(engine.observe(event(2, ignition=False), _TRUSTED), [])
+        started, = engine.observe(event(3, ignition=False), _TRUSTED)
+        self.assertEqual(started["type"], "prolonged_parking")
+        resolved, = engine.observe(event(4, ignition=True), _TRUSTED)
+        self.assertEqual(resolved["phase"], "resolved")
+        self.assertEqual(resolved["details"]["incidentId"], started["id"])

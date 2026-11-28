@@ -3,15 +3,17 @@
 from collections import Counter, deque
 
 from .anomaly import Lifecycle
+from .geofence import GeofenceEngine
 from .quality import QualityEngine
 from .state_engine import StateEngine
 from .telemetry import parse_timestamp
 
 
 class FleetIntelligence:
-    def __init__(self, *, quality_config=None, state_config=None):
+    def __init__(self, *, quality_config=None, state_config=None, zones=(), routes=(), geofence_options=None):
         self.quality = QualityEngine(quality_config)
         self.state = StateEngine(state_config)
+        self.geofence = GeofenceEngine(zones, routes, **(geofence_options or {}))
         self.gps_lifecycles = {}
         self.events = deque(maxlen=300)
         self.alerts = deque(maxlen=300)
@@ -31,15 +33,19 @@ class FleetIntelligence:
         vehicle_id = event["vehicleId"]
         self.quality_by_vehicle[vehicle_id] = quality
         gps_state = self.gps_lifecycles.setdefault(vehicle_id, Lifecycle())
+        now = parse_timestamp(event["timestamp"])
         gps_alert = gps_state.check(
-            vehicle_id, "gps_quality", parse_timestamp(event["timestamp"]), "warning",
+            vehicle_id, "gps_quality", now, "warning",
             not quality["trusted"], 0, {"reasons": quality["reasons"], "score": quality["score"]},
         )
-        alerts = self.state.observe(event, quality)
+        geofence_events = self.geofence.observe(event, quality)
+        state_input = {**event, "plannedStop": True} if self.geofence.is_planned_stop(vehicle_id, now) else event
+        alerts = self.state.observe(state_input, quality)
         if gps_alert is not None:
             alerts.append(gps_alert)
-        self._record(alerts)
-        return quality, alerts
+        events = alerts + geofence_events
+        self._record(events)
+        return quality, events
 
     def _record(self, events):
         self.events.extend(events)
@@ -53,6 +59,7 @@ class FleetIntelligence:
     def snapshot(self, now_seconds):
         return {
             "quality": self.quality_snapshot(),
+            "geofences": self.geofence.snapshot(now_seconds),
             "alerts": sorted(self.alerts, key=lambda item: item["timestamp"], reverse=True),
             "events": sorted(self.events, key=lambda item: item["timestamp"], reverse=True),
         }
