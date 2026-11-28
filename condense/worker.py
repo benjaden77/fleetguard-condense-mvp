@@ -6,10 +6,13 @@ import os
 import re
 import signal
 import sys
+from time import monotonic, time
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+from condense.routing import Destinations, invalid_route, telemetry_routes, timer_route
 from fleetguard.intelligence import FleetIntelligence
+from fleetguard.settings import intelligence_options
 from fleetguard.telemetry import normalize_event
 
 
@@ -24,7 +27,9 @@ def required(name):
     return value
 
 
-def kafka_topic(name):
+def kafka_topic(name, *, optional=False):
+    if optional and not os.environ.get(name, "").strip():
+        return None
     topic = required(name).strip()
     if topic in {".", ".."} or not re.fullmatch(r"[a-zA-Z0-9._-]{1,249}", topic):
         raise WorkerError(f"Invalid Kafka topic in {name}.")
@@ -93,9 +98,16 @@ def publish_event(producer, topic, key, event):
 
 def run():
     source = kafka_topic("KAFKA_INPUT_TOPIC")
-    destination = kafka_topic("KAFKA_OUTPUT_TOPIC")
-    if source == destination:
-        raise WorkerError("Kafka input and output topics must be different.")
+    destinations = Destinations(
+        telemetry=kafka_topic("KAFKA_OUTPUT_TOPIC"),
+        events=kafka_topic("KAFKA_EVENT_TOPIC", optional=True),
+        quality=kafka_topic("KAFKA_QUALITY_TOPIC", optional=True),
+        rejected=kafka_topic("KAFKA_REJECTED_TOPIC", optional=True),
+    )
+    topics = [topic for topic in (source, destinations.telemetry, destinations.events,
+                                  destinations.quality, destinations.rejected) if topic is not None]
+    if len(topics) != len(set(topics)):
+        raise WorkerError("Kafka input and each output topic must be distinct.")
     offset_reset = os.environ.get("KAFKA_OFFSET_RESET", "latest").strip().lower()
     if offset_reset not in {"earliest", "latest"}:
         raise WorkerError("KAFKA_OFFSET_RESET must be earliest or latest.")
@@ -103,7 +115,17 @@ def run():
     intelligence_flag = os.environ.get("FLEET_INTELLIGENCE_ENABLED", "0").strip()
     if intelligence_flag not in {"0", "1"}:
         raise WorkerError("FLEET_INTELLIGENCE_ENABLED must be 0 or 1.")
-    intelligence = FleetIntelligence() if intelligence_flag == "1" else None
+    intelligence = None
+    if intelligence_flag == "1":
+        try:
+            intelligence = FleetIntelligence(**intelligence_options(os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON")))
+        except ValueError as error:
+            raise WorkerError(str(error)) from None
+    elif destinations.events is not None or destinations.quality is not None:
+        raise WorkerError("Kafka events and quality topics require FLEET_INTELLIGENCE_ENABLED=1.")
+    clock = os.environ.get("FLEET_INTELLIGENCE_CLOCK", "wall").strip().lower()
+    if clock not in {"wall", "event"}:
+        raise WorkerError("FLEET_INTELLIGENCE_CLOCK must be wall or event.")
 
     settings = kafka_settings()
     consumer = Consumer({
@@ -133,27 +155,31 @@ def run():
 
         routed = 0
         skipped = 0
+        last_tick = monotonic()
         while not stopping:
             message = consumer.poll(1.0)
-            if message is None or stopping:
+            if stopping:
+                break
+            tick_at = monotonic()
+            if intelligence is not None and clock == "wall" and tick_at - last_tick >= 1:
+                last_tick = tick_at
+                for event in intelligence.tick(time()):
+                    for route in timer_route(event, destinations):
+                        publish_event(producer, *route)
+            if message is None:
                 continue
             if message.error() is not None:
                 raise KafkaException(message.error())
 
             event = telemetry_from(message.value())
-            if event is not None:
-                try:
-                    key = event["vehicleId"].encode("utf-8")
-                except UnicodeEncodeError:
-                    event = None
-                else:
-                    if intelligence is not None:
-                        quality, events = intelligence.observe(event)
-                        event["intelligence"] = {"quality": quality, "events": events}
-                    publish_event(producer, destination, key, event)
+            if event is None:
+                routes = invalid_route(destinations, message.topic(), message.partition(), message.offset())
+            else:
+                routes = telemetry_routes(event, destinations, intelligence)
+            for route in routes:
+                publish_event(producer, *route)
 
-            # Invalid events are deliberately discarded. A valid event advances
-            # its offset only after the destination broker acknowledges it.
+            # Every configured destination must acknowledge delivery before offset commit.
             committed = consumer.commit(message=message, asynchronous=False)
             if not committed:
                 raise WorkerError("Kafka returned no acknowledgement for the input offset.")
