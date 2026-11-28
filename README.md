@@ -13,6 +13,7 @@ python server.py
 - [版本及各阶段内容](docs/P0-VERSIONS.md)
 - [遥测字段审计](docs/TELEMETRY-AUDIT.md)
 - [Condense P0 隔离配置](docs/CONDENSE-P0.md)
+- [V2.0 验收与参赛材料](docs/P0-SUBMISSION.md)
 
 | GET 路径 | 内容 |
 | --- | --- |
