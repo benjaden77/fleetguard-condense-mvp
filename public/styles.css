@@ -72,6 +72,7 @@ h1, h2, p { margin: 0; }
 .sidebar-bottom strong { color: #edf4e9; font-size: 12px; }
 .connection-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #a5cbaa; box-shadow: 0 0 0 3px #355344; }
 .connection-dot.loading { background: #bac3bc; box-shadow: 0 0 0 3px #3d5045; }
+.connection-dot.quiet { background: #e3c48b; box-shadow: 0 0 0 3px #514931; }
 .connection-dot.error { background: #ebad79; box-shadow: 0 0 0 3px #574838; }
 
 .workspace { padding: 29px clamp(18px, 3.1vw, 50px) 40px; margin-left: 222px; }
@@ -81,7 +82,9 @@ h1 { font-size: clamp(25px, 2.4vw, 34px); line-height: 1.18; font-weight: 740; l
 h2 { font-size: 17px; line-height: 1.3; font-weight: 700; letter-spacing: -.015em; }
 .page-header p, .panel-header p { color: var(--quiet); margin-top: 7px; font-size: 13px; line-height: 1.5; }
 .header-actions, .map-header-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 9px; }
-.updated-at { font-size: 12px; color: var(--quiet); }
+.data-times { display: grid; gap: 2px; }
+.data-times:has(#updated-at:empty) { display: none; }
+.updated-at { font-size: 12px; color: var(--quiet); font-variant-numeric: tabular-nums; }
 .mode-badge, .panel-tag {
   display: inline-flex;
   align-items: center;
@@ -96,6 +99,7 @@ h2 { font-size: 17px; line-height: 1.3; font-weight: 700; letter-spacing: -.015e
   white-space: nowrap;
 }
 .mode-badge.demo { background: #f1ead6; border-color: #e8dfc7; color: #765d28; }
+.mode-badge.quiet { background: #f1f3ee; border-color: #e4e8e0; color: #546158; }
 .panel-tag .icon { width: 14px; height: 14px; }
 .button { border: 1px solid var(--line); border-radius: 7px; min-height: 37px; display: inline-flex; justify-content: center; align-items: center; gap: 7px; padding: 0 12px; font-size: 13px; font-weight: 650; white-space: nowrap; }
 .button .icon { width: 16px; height: 16px; }
@@ -252,7 +256,8 @@ h2 { font-size: 17px; line-height: 1.3; font-weight: 700; letter-spacing: -.015e
   .header-actions { gap: 5px; }
   .header-actions .button { min-height: 30px; padding-inline: 7px; font-size: 12px; }
   .header-actions .button .icon { display: none; }
-  .updated-at { width: 100%; text-align: right; order: 3; font-size: 10px; }
+  .data-times { width: 100%; text-align: right; order: 3; }
+  .updated-at { font-size: 10px; }
   .mode-badge { font-size: 10px; padding-inline: 5px; }
   .stat-card { display: grid; gap: 4px; min-height: 71px; padding: 5px 4px; }
   .stat-text { gap: 2px; }

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createDemoSource } from './lib/demo-source.mjs';
+import { createLiveIngest } from './lib/live-ingest.mjs';
 import { createLogSource } from './lib/log-source.mjs';
 import { latestVehicles, parseTimestamp } from './lib/telemetry.mjs';
 
@@ -19,17 +20,29 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-export function createFleetServer({ mode = 'demo', logDir = 'logs', refreshMs = 3_000, staleMs = 30_000 } = {}) {
-  const getSnapshot = mode === 'logs' ? createLogSource(resolve(logDir), refreshMs) : createDemoSource(Date.now(), staleMs);
+export function createFleetServer({ mode = 'demo', logDir = 'logs', refreshMs = 3_000, staleMs = 30_000, ingestToken } = {}) {
+  const directory = resolve(logDir);
+  const liveIngest = mode === 'live' ? createLiveIngest(directory, ingestToken) : null;
+  const getSnapshot = mode === 'demo' ? createDemoSource(Date.now(), staleMs) : createLogSource(directory, refreshMs);
 
   return createServer(async (request, response) => {
     try {
+      const url = new URL(request.url, 'http://localhost');
+      if (url.pathname === '/api/telemetry') {
+        if (!liveIngest) return sendJson(response, 404, { error: '实时接入未开启' });
+        if (request.method !== 'POST') {
+          response.setHeader('Allow', 'POST');
+          return sendJson(response, 405, { error: '仅支持 POST 请求' });
+        }
+        const { status, body } = await liveIngest.receive(request);
+        return sendJson(response, status, body);
+      }
+
       if (request.method !== 'GET') {
         response.setHeader('Allow', 'GET');
         return sendJson(response, 405, { error: '仅支持 GET 请求' });
       }
 
-      const url = new URL(request.url, 'http://localhost');
       const trackRoute = /^\/api\/vehicles\/([^/]+)\/track$/.exec(url.pathname);
 
       if (url.pathname === '/api/fleet') {
@@ -41,6 +54,7 @@ export function createFleetServer({ mode = 'demo', logDir = 'logs', refreshMs = 
           refreshMs,
           staleMs,
           ...quality,
+          ...liveIngest?.metadata(),
           vehicles: latestVehicles(tracks, now, staleMs),
         });
       }
@@ -75,7 +89,7 @@ export function createFleetServer({ mode = 'demo', logDir = 'logs', refreshMs = 
       return response.end(content);
     } catch (error) {
       console.error('FleetGuard request failed:', error.code || error.name);
-      return sendJson(response, 503, { error: '暂时无法读取车队资料，请检查日志目录和服务状态' });
+      return sendJson(response, 503, { error: '车队数据暂时不可用，请检查日志目录和服务状态' });
     }
   });
 }
@@ -90,16 +104,19 @@ function integerSetting(name, fallback, min, max) {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const mode = process.env.FLEET_MODE ?? (process.env.FLEET_LOG_DIR ? 'logs' : 'demo');
-  if (!['demo', 'logs'].includes(mode)) throw new Error('FLEET_MODE must be demo or logs');
+  const ingestToken = process.env.FLEET_INGEST_TOKEN;
+  const defaultMode = ingestToken ? 'live' : process.env.FLEET_LOG_DIR ? 'logs' : 'demo';
+  const mode = process.env.FLEET_MODE ?? defaultMode;
+  if (!['live', 'demo', 'logs'].includes(mode)) throw new Error('FLEET_MODE must be live, demo or logs');
 
   const logDir = process.env.FLEET_LOG_DIR || 'logs';
   const port = integerSetting('PORT', 3000, 0, 65_535);
   const refreshMs = integerSetting('FLEET_REFRESH_MS', 3_000, 200, 60_000);
   const staleMs = integerSetting('FLEET_STALE_MS', 30_000, 1_000, 86_400_000);
-  const server = createFleetServer({ mode, logDir, refreshMs, staleMs });
+  const server = createFleetServer({ mode, logDir, refreshMs, staleMs, ingestToken });
   server.listen(port, '127.0.0.1', () => {
     console.log(`FleetGuard (${mode}): http://127.0.0.1:${server.address().port}`);
   });
-  if (mode === 'logs') console.log(`Watching log snapshots in ${resolve(logDir)}`);
+  if (mode !== 'demo') console.log(`Reading telemetry logs from ${resolve(logDir)}`);
+  if (mode === 'live') console.log('Accepting telemetry at POST /api/telemetry');
 }

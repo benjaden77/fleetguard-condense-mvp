@@ -13,6 +13,8 @@ const ui = {
   sourceCaption: find('source-caption'),
   badge: find('mode-badge'),
   updatedAt: find('updated-at'),
+  lastArrival: find('last-arrival'),
+  lastSample: find('last-sample'),
   refresh: find('refresh'),
   notice: find('notice'),
   search: find('search'),
@@ -24,6 +26,7 @@ const ui = {
   mapPanel: document.querySelector('.map-panel'),
   mapSubtitle: find('map-subtitle'),
   liveBadge: find('map-mode'),
+  mapEmpty: find('map-empty'),
   coordinates: find('map-coordinates'),
   goLive: find('go-live'),
   history: find('history'),
@@ -45,6 +48,7 @@ const ui = {
 const statCards = [...document.querySelectorAll('.stat-card')];
 const state = {
   fleet: null,
+  fleetReceivedAt: 0,
   fetching: false,
   failed: false,
   filter: 'all',
@@ -75,16 +79,28 @@ function displayTime(iso, showDate = false) {
   return (showDate ? dateFormatter : timeFormatter).format(date);
 }
 
+function displayRecentTime(iso, serverTime) {
+  const includeDate = new Date(iso).toDateString() !== new Date(serverTime).toDateString();
+  return displayTime(iso, includeDate);
+}
+
+function vehicleIsStale(vehicle) {
+  if (vehicle.stale) return true;
+  if (!state.failed || !Number.isFinite(state.fleet?.staleMs)) return false;
+  const estimatedTime = Date.parse(state.fleet.serverTime) + performance.now() - state.fleetReceivedAt;
+  return estimatedTime - Date.parse(vehicle.timestamp) >= state.fleet.staleMs;
+}
+
 function vehicleStatus(vehicle) {
-  return vehicle.stale ? 'unknown' : vehicle.status;
+  return vehicleIsStale(vehicle) ? 'unknown' : vehicle.status;
 }
 
 function statusText(vehicle) {
-  return vehicle.stale ? '待更新' : statusLabels[vehicle.status] ?? '未知';
+  return vehicleIsStale(vehicle) ? '待更新' : statusLabels[vehicle.status] ?? '未知';
 }
 
 function lastVehicleStatus(vehicle) {
-  return vehicle.stale ? `待更新（上次${statusLabels[vehicle.status] ?? '状态未知'}）` : statusText(vehicle);
+  return vehicleIsStale(vehicle) ? `待更新（上次${statusLabels[vehicle.status] ?? '状态未知'}）` : statusText(vehicle);
 }
 
 function speedText(vehicle) {
@@ -122,7 +138,7 @@ function createNode(tag, className, text = '') {
 }
 
 function setNotice(node, text, error = false) {
-  node.textContent = text;
+  if (node.textContent !== text) node.textContent = text;
   node.hidden = !text;
   node.classList.toggle('error', error);
 }
@@ -130,17 +146,55 @@ function setNotice(node, text, error = false) {
 function renderSource() {
   const fleet = state.fleet;
   const demo = fleet?.mode === 'demo';
-  ui.sourceDot.className = `connection-dot${state.failed ? ' error' : fleet ? '' : ' loading'}`;
-  ui.sourceName.textContent = state.failed ? '连接中断' : fleet ? (demo ? '模拟日志' : 'Condense 日志') : '连接数据源';
-  ui.sourceCaption.textContent = fleet ? `${fleet.totalRecords} 条有效日志` : '等待车队数据';
+  const live = fleet?.mode === 'live';
+  const received = fleet?.receivedEvents ?? 0;
+  const hasArrivals = live && Boolean(received || fleet.lastReceivedAt);
+  const arrivalGap = hasArrivals && fleet.lastReceivedAt
+    ? Date.parse(fleet.serverTime) - Date.parse(fleet.lastReceivedAt)
+    : 0;
+  const quiet = hasArrivals && arrivalGap >= 60_000;
+  let sourceName = '连接数据源';
+  let sourceCaption = '等待车队数据';
+  let sourceStatus = ' loading';
+  let badgeText = '';
+  if (fleet) {
+    sourceStatus = '';
+    sourceCaption = `${fleet.totalRecords} 条有效日志`;
+    sourceName = demo ? '模拟日志' : 'Condense 日志';
+    badgeText = demo ? '模拟演示' : '日志数据';
+  }
+  if (live) {
+    sourceName = hasArrivals ? '已接入实时数据' : 'Condense 实时接入';
+    sourceCaption = hasArrivals ? `本次接收 ${received} 条` : '等待本次实时上报';
+    if (quiet) sourceCaption += ` · 已间隔 ${Math.floor(arrivalGap / 60_000)} 分钟`;
+    sourceStatus = hasArrivals ? (quiet ? ' quiet' : '') : ' loading';
+    badgeText = hasArrivals ? '实时接入' : '等待实时数据';
+  }
+  ui.sourceDot.className = `connection-dot${state.failed ? ' error' : sourceStatus}`;
+  ui.sourceName.textContent = state.failed ? '暂时无法同步' : sourceName;
+  ui.sourceCaption.textContent = sourceCaption;
   ui.badge.hidden = !fleet;
   ui.badge.classList.toggle('demo', demo);
-  ui.badge.textContent = demo ? '模拟演示' : '日志数据';
-  ui.updatedAt.textContent = fleet ? `同步于 ${displayTime(fleet.serverTime)}` : '';
+  ui.badge.classList.toggle('quiet', live && (!hasArrivals || quiet));
+  ui.badge.textContent = badgeText;
+  ui.updatedAt.textContent = fleet ? `看板同步 ${displayRecentTime(fleet.serverTime, new Date())}` : '';
   ui.updatedAt.title = fleet ? displayTime(fleet.serverTime, true) : '';
+  ui.lastArrival.hidden = !live;
+  const latestSample = live && fleet.vehicles.reduce(
+    (latest, vehicle) => vehicle.timestamp > latest ? vehicle.timestamp : latest, ''
+  );
+  ui.lastSample.hidden = !live || !latestSample;
+  if (live) {
+    ui.lastArrival.textContent = fleet.lastReceivedAt ? `最近接收 ${displayRecentTime(fleet.lastReceivedAt, fleet.serverTime)}` : '最近接收 · 等待上报';
+    ui.lastArrival.title = fleet.lastReceivedAt ? `服务端接收时间 ${displayTime(fleet.lastReceivedAt, true)}` : '';
+    if (latestSample) {
+      ui.lastSample.textContent = `最近 GPS 采样 ${displayRecentTime(latestSample, fleet.serverTime)}`;
+      ui.lastSample.title = `车端 GPS 采样时间 ${displayTime(latestSample, true)}`;
+    }
+  }
 
   if (state.failed) {
-    setNotice(ui.notice, fleet ? '暂时无法刷新。页面保留上一次同步的车辆数据。' : '暂时无法读取车辆日志，请刷新重试。', true);
+    setNotice(ui.notice, fleet ? '暂时无法同步，当前显示上一次读取的车队数据。' : '暂时无法连接车队服务，请刷新重试。', true);
     return;
   }
   const quality = [];
@@ -148,7 +202,11 @@ function renderSource() {
   if (fleet?.duplicateRecords) quality.push(`重复记录 ${fleet.duplicateRecords} 条`);
   if (fleet?.conflictingRecords) quality.push(`冲突记录 ${fleet.conflictingRecords} 条`);
   if (fleet?.skippedFiles) quality.push(`跳过文件 ${fleet.skippedFiles} 个`);
-  setNotice(ui.notice, quality.length ? `日志处理 · ${quality.join(' · ')}` : '');
+  if (live && !fleet.vehicles.length && !hasArrivals) {
+    setNotice(ui.notice, '实时接入已启动。请启动 Condense 工作流，将车队遥测发送到已配置的接入端点。收到首条有效 GPS 事件后，车辆会自动显示。');
+  } else {
+    setNotice(ui.notice, quality.length ? `${live ? '事件处理' : '日志处理'} · ${quality.join(' · ')}` : '');
+  }
 }
 
 function renderStats() {
@@ -184,7 +242,7 @@ function renderList(vehicles) {
     const main = createNode('span', 'vehicle-main');
     const description = [vehicle.vehicleName, speedText(vehicle)].filter(Boolean).join(' · ');
     const subline = createNode('small', '', description);
-    subline.title = `${description} · ${displayTime(vehicle.timestamp, true)}`;
+    subline.title = `${description} · GPS 采样 ${displayTime(vehicle.timestamp, true)}`;
     const label = createNode('strong', '', vehicle.vehicleId);
     label.title = vehicle.vehicleId;
     main.append(label, subline);
@@ -193,7 +251,10 @@ function renderList(vehicles) {
     if (previouslyFocused === vehicle.vehicleId) focusTarget = row;
   }
   if (!vehicles.length) {
-    const label = total ? '没有符合条件的车辆' : state.fleet ? '暂无车辆日志' : state.failed ? '暂无可用的车辆数据' : '加载中…';
+    let label = '加载中…';
+    if (state.failed) label = '暂无可用的车辆数据';
+    else if (total) label = '没有符合条件的车辆';
+    else if (state.fleet) label = state.fleet.mode === 'live' ? '等待车端上报' : '暂无车辆日志';
     rows.append(createNode('p', 'empty', label));
   }
   ui.list.replaceChildren(rows);
@@ -201,7 +262,7 @@ function renderList(vehicles) {
   focusTarget?.focus({ preventScroll: true });
 
   const selected = selectedVehicle();
-  ui.detail.textContent = selected ? `${lastVehicleStatus(selected)} · 上报于 ${displayTime(selected.timestamp, true)}` : '选择车辆查看位置与轨迹';
+  ui.detail.textContent = selected ? `${lastVehicleStatus(selected)} · GPS 采样 ${displayTime(selected.timestamp, true)}` : '选择车辆查看位置与轨迹';
   ui.toTrack.hidden = !selected;
 }
 
@@ -228,13 +289,16 @@ function renderMap(vehicles, refit) {
   ui.goLive.hidden = !track;
   ui.liveBadge.hidden = Boolean(track);
   ui.mapSubtitle.textContent = track ? `${track.vehicleId} · ${track.points.length} 个 GPS 采样点` : '离线 GPS 坐标网格';
+  ui.mapEmpty.textContent = state.fleet?.mode === 'live' && !state.fleet.vehicles.length && !state.failed
+    ? '等待车辆 GPS 事件'
+    : '暂无可用的 GPS 位置';
   ui.coordinates.hidden = !vehicle;
   if (vehicle) {
     const accuracy = Number.isFinite(vehicle.accuracyM) ? ` · 精度约 ${Math.round(vehicle.accuracyM)} m` : '';
     ui.coordinates.textContent = `${vehicle.latitude.toFixed(5)}°, ${vehicle.longitude.toFixed(5)}°${accuracy}`;
   }
   map.setFrame({
-    vehicles,
+    vehicles: state.failed ? vehicles.map(vehicle => ({ ...vehicle, stale: vehicleIsStale(vehicle) })) : vehicles,
     trail: track?.points ?? [],
     times: track?.times ?? [],
     position: state.position,
@@ -264,6 +328,7 @@ async function refreshFleet() {
   const previousFleet = state.fleet;
   try {
     state.fleet = await requestJson('/api/fleet', AbortSignal.timeout(10_000));
+    state.fleetReceivedAt = performance.now();
     state.failed = false;
     if (!selectedVehicle()) state.selectedId = '';
   } catch {
