@@ -2,6 +2,7 @@
 
 from collections import Counter, deque
 
+from .analytics import operational_summary
 from .anomaly import Lifecycle
 from .geofence import GeofenceEngine
 from .quality import QualityEngine
@@ -60,10 +61,12 @@ class FleetIntelligence:
         return events
 
     def snapshot(self, now_seconds):
+        trips = self.trips.snapshot()
         return {
             "quality": self.quality_snapshot(),
             "geofences": self.geofence.snapshot(now_seconds),
-            "trips": self.trips.snapshot(),
+            "trips": trips,
+            "operations": operational_summary(trips, now_seconds),
             "alerts": sorted(self.alerts, key=lambda item: item["timestamp"], reverse=True),
             "events": sorted(self.events, key=lambda item: item["timestamp"], reverse=True),
         }
