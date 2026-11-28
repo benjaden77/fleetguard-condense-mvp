@@ -2,9 +2,6 @@ name: Build FleetGuard Docker Image
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/workflows/docker-build.yml"
 
 permissions:
   contents: read
@@ -15,36 +12,21 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      IMAGE: ghcr.io/benjaden77/fleetguard-transform:0.1.0
+      IMAGE: ghcr.io/benjaden77/fleetguard-transform:sha-${{ github.sha }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Prepare build context
-        run: |
-          mkdir -p /tmp/fleetguard-build/condense
-          mkdir -p /tmp/fleetguard-build/fleetguard
-
-          cp condense/Dockerfile \
-            /tmp/fleetguard-build/Dockerfile
-
-          cp condense/worker.py \
-            condense/requirements.txt \
-            /tmp/fleetguard-build/condense/
-
-          cp fleetguard/__init__.py \
-            fleetguard/telemetry.py \
-            /tmp/fleetguard-build/fleetguard/
-
       - name: Build Docker image
         run: |
           docker build \
             --platform linux/amd64 \
+            -f condense/Dockerfile \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
             -t "$IMAGE" \
-            /tmp/fleetguard-build
+            .
 
       - name: Login to GitHub Container Registry
         env:

@@ -9,6 +9,7 @@ import sys
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+from fleetguard.intelligence import FleetIntelligence
 from fleetguard.telemetry import normalize_event
 
 
@@ -99,6 +100,11 @@ def run():
     if offset_reset not in {"earliest", "latest"}:
         raise WorkerError("KAFKA_OFFSET_RESET must be earliest or latest.")
 
+    intelligence_flag = os.environ.get("FLEET_INTELLIGENCE_ENABLED", "0").strip()
+    if intelligence_flag not in {"0", "1"}:
+        raise WorkerError("FLEET_INTELLIGENCE_ENABLED must be 0 or 1.")
+    intelligence = FleetIntelligence() if intelligence_flag == "1" else None
+
     settings = kafka_settings()
     consumer = Consumer({
         **settings,
@@ -141,6 +147,9 @@ def run():
                 except UnicodeEncodeError:
                     event = None
                 else:
+                    if intelligence is not None:
+                        quality, _events = intelligence.observe(event)
+                        event["intelligence"] = {"quality": quality}
                     publish_event(producer, destination, key, event)
 
             # Invalid events are deliberately discarded. A valid event advances
