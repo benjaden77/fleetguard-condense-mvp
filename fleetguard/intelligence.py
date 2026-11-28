@@ -6,6 +6,7 @@ from .analytics import operational_summary
 from .anomaly import Lifecycle
 from .geofence import GeofenceEngine
 from .quality import QualityEngine
+from .risk import RiskEngine
 from .state_engine import StateEngine
 from .telemetry import parse_timestamp
 from .trip_engine import TripEngine
@@ -13,11 +14,12 @@ from .trip_engine import TripEngine
 
 class FleetIntelligence:
     def __init__(self, *, quality_config=None, state_config=None, zones=(), routes=(),
-                 geofence_options=None, trip_options=None):
+                 geofence_options=None, trip_options=None, risk_options=None):
         self.quality = QualityEngine(quality_config)
         self.state = StateEngine(state_config)
         self.geofence = GeofenceEngine(zones, routes, **(geofence_options or {}))
         self.trips = TripEngine(**(trip_options or {}))
+        self.risk = RiskEngine(**(risk_options or {}))
         self.gps_lifecycles = {}
         self.events = deque(maxlen=300)
         self.alerts = deque(maxlen=300)
@@ -48,10 +50,12 @@ class FleetIntelligence:
         if gps_alert is not None:
             alerts.append(gps_alert)
         events = alerts + geofence_events + self.trips.observe(event, quality)
+        self.risk.observe(event, quality)
         self._record(events)
         return quality, events
 
     def _record(self, events):
+        self.risk.record_alerts(event for event in events if event["type"] != "gps_quality")
         self.events.extend(events)
         self.alerts.extend(event for event in events if event["severity"] in {"warning", "high", "critical"})
 
@@ -67,6 +71,7 @@ class FleetIntelligence:
             "geofences": self.geofence.snapshot(now_seconds),
             "trips": trips,
             "operations": operational_summary(trips, now_seconds),
+            "risk": self.risk.snapshot(now_seconds),
             "alerts": sorted(self.alerts, key=lambda item: item["timestamp"], reverse=True),
             "events": sorted(self.events, key=lambda item: item["timestamp"], reverse=True),
         }
