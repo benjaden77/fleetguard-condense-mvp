@@ -1,0 +1,485 @@
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import urllib.error
+
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, unquote
+
+from confluent_kafka import Consumer, KafkaException
+
+
+ROOT = Path(__file__).resolve().parent
+PUBLIC = (ROOT / "public").resolve()
+
+BACKEND = "http://127.0.0.1:3000"
+INGEST_URL = BACKEND + "/api/telemetry"
+
+STOP = threading.Event()
+
+
+def required(name):
+    value = os.environ.get(name)
+
+    if not value or not value.strip():
+        raise RuntimeError(f"Missing environment variable: {name}")
+
+    return value
+
+
+# ============================================================
+# Public HTTP gateway
+# ============================================================
+
+class GatewayHandler(BaseHTTPRequestHandler):
+
+    def log_message(self, *args):
+        # Avoid excessive logs from dashboard refresh requests.
+        pass
+
+    def respond(self, status, body, content_type):
+
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def serve_request(self):
+
+        target = urlsplit(self.path)
+        path = unquote(target.path)
+
+        if path == "/healthz":
+            return self.respond(
+                200,
+                b'{"status":"running"}',
+                "application/json",
+            )
+
+        # Only expose the existing read-only FleetGuard APIs.
+        is_read_api = (
+            path == "/api/fleet"
+            or re.fullmatch(
+                r"/api/vehicles/[^/]+/track",
+                path,
+            )
+        )
+
+        if is_read_api:
+
+            endpoint = BACKEND + target.path
+
+            if target.query:
+                endpoint += "?" + target.query
+
+            try:
+                with urllib.request.urlopen(
+                    endpoint,
+                    timeout=10,
+                ) as response:
+
+                    return self.respond(
+                        response.status,
+                        response.read(),
+                        response.headers.get(
+                            "Content-Type",
+                            "application/json",
+                        ),
+                    )
+
+            except urllib.error.HTTPError as error:
+                return self.respond(
+                    error.code,
+                    b'{"error":"Backend request failed"}',
+                    "application/json",
+                )
+
+            except Exception:
+                return self.respond(
+                    502,
+                    b'{"error":"Backend unavailable"}',
+                    "application/json",
+                )
+
+        # Never expose the private telemetry ingestion API.
+        if path.startswith("/api/"):
+            return self.send_error(404)
+
+        # Serve only files within the public frontend directory.
+        relative = (
+            "index.html"
+            if path == "/"
+            else path.lstrip("/")
+        )
+
+        file_path = (PUBLIC / relative).resolve()
+
+        if not file_path.is_relative_to(PUBLIC):
+            return self.send_error(403)
+
+        if not file_path.is_file():
+            return self.send_error(404)
+
+        content_type = (
+            mimetypes.guess_type(str(file_path))[0]
+            or "application/octet-stream"
+        )
+
+        return self.respond(
+            200,
+            file_path.read_bytes(),
+            content_type,
+        )
+
+    def do_GET(self):
+        self.serve_request()
+
+    def do_HEAD(self):
+        self.serve_request()
+
+    def do_POST(self):
+        self.send_error(405)
+
+
+# ============================================================
+# Start existing FleetGuard backend
+# ============================================================
+
+def start_backend(token):
+
+    env = os.environ.copy()
+
+    env.update({
+        "FLEET_MODE": "live",
+        "FLEET_LOG_DIR": "/app/logs/condense",
+        "FLEET_INGEST_TOKEN": token,
+        "FLEET_HOST": "127.0.0.1",
+        "FLEET_PORT": "3000",
+        "PORT": "3000",
+        "portNumber": "3000",
+    })
+
+    process = subprocess.Popen(
+        [sys.executable, "-u", "server.py"],
+        cwd=ROOT,
+        env=env,
+    )
+
+    return process
+
+
+def wait_backend(process):
+
+    for _ in range(60):
+
+        if STOP.is_set():
+            raise RuntimeError("Startup stopped")
+
+        if process.poll() is not None:
+            raise RuntimeError("FleetGuard backend exited")
+
+        try:
+            with urllib.request.urlopen(
+                BACKEND + "/api/fleet",
+                timeout=2,
+            ) as response:
+
+                if response.status == 200:
+                    print("BACKEND_READY", flush=True)
+                    return
+
+        except Exception:
+            STOP.wait(1)
+
+    raise RuntimeError("Backend startup timeout")
+
+
+# ============================================================
+# Kafka -> private FleetGuard API
+# ============================================================
+
+def make_consumer():
+
+    protocol = required(
+        "KAFKA_SECURITY_PROTOCOL"
+    ).strip().upper()
+
+    mechanism = required(
+        "KAFKA_SASL_MECHANISM"
+    ).strip().upper()
+
+    if protocol not in {
+        "SASL_SSL",
+        "SASL_PLAINTEXT",
+    }:
+        raise RuntimeError("Invalid Kafka security protocol")
+
+    if mechanism not in {
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-512",
+        "PLAIN",
+    }:
+        raise RuntimeError("Invalid SASL mechanism")
+
+    if protocol == "SASL_PLAINTEXT" and mechanism == "PLAIN":
+        raise RuntimeError("PLAIN requires TLS")
+
+    offset_reset = os.environ.get(
+        "KAFKA_OFFSET_RESET",
+        "latest",
+    ).strip().lower()
+
+    if offset_reset not in {"latest", "earliest"}:
+        raise RuntimeError("Invalid offset reset policy")
+
+    return Consumer({
+        "bootstrap.servers": required("KAFKA_BROKERS"),
+        "security.protocol": protocol,
+        "sasl.mechanism": mechanism,
+        "sasl.username": required("KAFKA_USERNAME"),
+        "sasl.password": required("KAFKA_PASSWORD"),
+        "group.id": required("KAFKA_GROUP_ID"),
+        "client.id": "fleetguard-cloud-dashboard",
+        "auto.offset.reset": offset_reset,
+        "enable.auto.commit": False,
+        "enable.auto.offset.store": False,
+        "allow.auto.create.topics": False,
+        "reconnect.backoff.ms": 1000,
+        "reconnect.backoff.max.ms": 10000,
+        "log_level": 4,
+    })
+
+
+def forward_event(event, token):
+
+    body = json.dumps(
+        event,
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+    request = urllib.request.Request(
+        INGEST_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(
+        request,
+        timeout=10,
+    ) as response:
+
+        if response.status != 202:
+            raise RuntimeError(
+                f"Ingest failed: HTTP {response.status}"
+            )
+
+
+def commit_message(consumer, message):
+
+    partitions = consumer.commit(
+        message=message,
+        asynchronous=False,
+    )
+
+    if not partitions:
+        raise RuntimeError("Kafka commit not acknowledged")
+
+    for partition in partitions:
+        if partition.error is not None:
+            raise KafkaException(partition.error)
+
+
+def consume(consumer, process, token):
+
+    topic = required("KAFKA_INPUT_TOPIC")
+
+    def on_assign(client, partitions):
+        print(
+            f"KAFKA_ASSIGNED | partitions={len(partitions)}",
+            flush=True,
+        )
+
+    consumer.subscribe(
+        [topic],
+        on_assign=on_assign,
+    )
+
+    print(f"DASHBOARD_SUBSCRIBED | topic={topic}", flush=True)
+
+    received = 0
+    skipped = 0
+
+    while not STOP.is_set():
+
+        if process.poll() is not None:
+            raise RuntimeError("FleetGuard backend stopped")
+
+        message = consumer.poll(1.0)
+
+        if message is None:
+            continue
+
+        if message.error():
+            raise KafkaException(message.error())
+
+        try:
+            event = json.loads(
+                message.value().decode("utf-8")
+            )
+
+            valid = (
+                isinstance(event, dict)
+                and isinstance(event.get("vehicleId"), str)
+                and isinstance(event.get("timestamp"), str)
+            )
+
+        except (ValueError, TypeError, AttributeError):
+            valid = False
+
+        if not valid:
+
+            commit_message(consumer, message)
+
+            skipped += 1
+
+            if skipped == 1 or skipped % 100 == 0:
+                print(
+                    f"SKIPPED_INVALID | count={skipped}",
+                    flush=True,
+                )
+
+            continue
+
+        # Commit only after the dashboard accepts the event.
+        forward_event(event, token)
+        commit_message(consumer, message)
+
+        received += 1
+
+        if received == 1 or received % 100 == 0:
+
+            print(
+                f"DASHBOARD_RECEIVED | count={received}",
+                flush=True,
+            )
+
+
+# ============================================================
+# Cloud application entry point
+# ============================================================
+
+def main():
+
+    signal.signal(
+        signal.SIGTERM,
+        lambda *_: STOP.set(),
+    )
+
+    signal.signal(
+        signal.SIGINT,
+        lambda *_: STOP.set(),
+    )
+
+    token = secrets.token_hex(32)
+
+    process = None
+    consumer = None
+    gateway = None
+
+    print("FLEETGUARD_CLOUD_START | version=0.1.0", flush=True)
+
+    try:
+
+        process = start_backend(token)
+
+        wait_backend(process)
+
+        port = int(
+            os.environ.get("portNumber") or "8080"
+        )
+
+        if port == 3000:
+            raise RuntimeError(
+                "External port must differ from backend port"
+            )
+
+        gateway = ThreadingHTTPServer(
+            ("0.0.0.0", port),
+            GatewayHandler,
+        )
+
+        gateway_thread = threading.Thread(
+            target=gateway.serve_forever,
+            daemon=True,
+        )
+
+        gateway_thread.start()
+
+        print(
+            f"DASHBOARD_HTTP_READY | port={port}",
+            flush=True,
+        )
+
+        consumer = make_consumer()
+
+        consume(consumer, process, token)
+
+    except Exception as error:
+
+        print(
+            f"CLOUD_ERROR | {type(error).__name__}",
+            flush=True,
+        )
+
+        # Do not print credentials or arbitrary exception details.
+        if isinstance(error, RuntimeError):
+            print(str(error), flush=True)
+
+        return 1
+
+    finally:
+
+        if consumer is not None:
+            consumer.close()
+
+        if gateway is not None:
+            gateway.shutdown()
+            gateway.server_close()
+
+        if process is not None:
+
+            process.terminate()
+
+            try:
+                process.wait(timeout=10)
+
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+        print("FLEETGUARD_CLOUD_STOP", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
