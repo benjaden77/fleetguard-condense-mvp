@@ -7,13 +7,16 @@ from .geofence import GeofenceEngine
 from .quality import QualityEngine
 from .state_engine import StateEngine
 from .telemetry import parse_timestamp
+from .trip_engine import TripEngine
 
 
 class FleetIntelligence:
-    def __init__(self, *, quality_config=None, state_config=None, zones=(), routes=(), geofence_options=None):
+    def __init__(self, *, quality_config=None, state_config=None, zones=(), routes=(),
+                 geofence_options=None, trip_options=None):
         self.quality = QualityEngine(quality_config)
         self.state = StateEngine(state_config)
         self.geofence = GeofenceEngine(zones, routes, **(geofence_options or {}))
+        self.trips = TripEngine(**(trip_options or {}))
         self.gps_lifecycles = {}
         self.events = deque(maxlen=300)
         self.alerts = deque(maxlen=300)
@@ -43,7 +46,7 @@ class FleetIntelligence:
         alerts = self.state.observe(state_input, quality)
         if gps_alert is not None:
             alerts.append(gps_alert)
-        events = alerts + geofence_events
+        events = alerts + geofence_events + self.trips.observe(event, quality)
         self._record(events)
         return quality, events
 
@@ -52,7 +55,7 @@ class FleetIntelligence:
         self.alerts.extend(event for event in events if event["severity"] in {"warning", "high", "critical"})
 
     def tick(self, now_seconds):
-        events = self.state.tick(now_seconds)
+        events = self.state.tick(now_seconds) + self.trips.tick(now_seconds)
         self._record(events)
         return events
 
@@ -60,6 +63,7 @@ class FleetIntelligence:
         return {
             "quality": self.quality_snapshot(),
             "geofences": self.geofence.snapshot(now_seconds),
+            "trips": self.trips.snapshot(),
             "alerts": sorted(self.alerts, key=lambda item: item["timestamp"], reverse=True),
             "events": sorted(self.events, key=lambda item: item["timestamp"], reverse=True),
         }
