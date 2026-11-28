@@ -15,10 +15,26 @@ from fleetguard.telemetry import latest_vehicles, parse_timestamp
 PUBLIC = Path(__file__).resolve().parent / "public"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+
     "/gps-map.js": ("gps-map.js", "text/javascript; charset=utf-8"),
+
+    "/real-map.js": ("real-map.js", "text/javascript; charset=utf-8"),
+
+    "/vendor/leaflet/leaflet.js": (
+        "vendor/leaflet/leaflet.js",
+        "text/javascript; charset=utf-8"
+    ),
+
+    "/vendor/leaflet/leaflet.css": (
+        "vendor/leaflet/leaflet.css",
+        "text/css; charset=utf-8"
+    ),
 }
 TRACK_ROUTE = re.compile(r"/api/vehicles/([^/]+)/track")
 

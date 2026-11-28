@@ -1,4 +1,4 @@
-import { createGpsMap } from './gps-map.js';
+import { createRealMap } from './real-map.js';
 
 const find = id => document.getElementById(id);
 const statusLabels = {
@@ -60,14 +60,22 @@ const state = {
   trackRequest: null,
   pollTimer: null
 };
-const map = createGpsMap({
+const map = createRealMap({
   map: ui.map,
   canvas: find('map-canvas'),
   markers: find('markers'),
   scaleLine: find('scale-line'),
   scaleLabel: find('scale-label'),
   empty: find('map-empty'),
-  onSelect: selectVehicle
+  onSelect: selectVehicle,
+
+  onModeChange: mode => {
+    if (!state.track) {
+      ui.mapSubtitle.textContent = mode === 'real'
+        ? 'OpenStreetMap · 实时 GPS 定位'
+        : '离线 GPS 坐标网格';
+    }
+  }
 });
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false });
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
@@ -288,7 +296,11 @@ function renderMap(vehicles, refit) {
   ui.playback.hidden = !track;
   ui.goLive.hidden = !track;
   ui.liveBadge.hidden = Boolean(track);
-  ui.mapSubtitle.textContent = track ? `${track.vehicleId} · ${track.points.length} 个 GPS 采样点` : '离线 GPS 坐标网格';
+  ui.mapSubtitle.textContent = track
+  ? `${track.vehicleId} · ${track.points.length} 个 GPS 采样点`
+  : map.mode === 'real'
+    ? 'OpenStreetMap · 实时 GPS 定位'
+    : '离线 GPS 坐标网格';
   ui.mapEmpty.textContent = state.fleet?.mode === 'live' && !state.fleet.vehicles.length && !state.failed
     ? '等待车辆 GPS 事件'
     : '暂无可用的 GPS 位置';
