@@ -1,13 +1,20 @@
 """Shared incremental computation for the stream worker and the dashboard."""
 
-from collections import Counter
+from collections import Counter, deque
 
+from .anomaly import Lifecycle
 from .quality import QualityEngine
+from .state_engine import StateEngine
+from .telemetry import parse_timestamp
 
 
 class FleetIntelligence:
-    def __init__(self, *, quality_config=None):
+    def __init__(self, *, quality_config=None, state_config=None):
         self.quality = QualityEngine(quality_config)
+        self.state = StateEngine(state_config)
+        self.gps_lifecycles = {}
+        self.events = deque(maxlen=300)
+        self.alerts = deque(maxlen=300)
         self.quality_by_vehicle = {}
         self.quality_counts = Counter()
         self.quality_reasons = Counter()
@@ -18,12 +25,37 @@ class FleetIntelligence:
         self.quality_counts["accepted"] += int(quality["accepted"])
         self.quality_counts["trusted"] += int(quality["accepted"] and quality["trusted"])
         self.quality_reasons.update(quality["reasons"])
-        if quality["accepted"]:
-            self.quality_by_vehicle[event["vehicleId"]] = quality
-        return quality, []
+        if not quality["accepted"]:
+            return quality, []
+
+        vehicle_id = event["vehicleId"]
+        self.quality_by_vehicle[vehicle_id] = quality
+        gps_state = self.gps_lifecycles.setdefault(vehicle_id, Lifecycle())
+        gps_alert = gps_state.check(
+            vehicle_id, "gps_quality", parse_timestamp(event["timestamp"]), "warning",
+            not quality["trusted"], 0, {"reasons": quality["reasons"], "score": quality["score"]},
+        )
+        alerts = self.state.observe(event, quality)
+        if gps_alert is not None:
+            alerts.append(gps_alert)
+        self._record(alerts)
+        return quality, alerts
+
+    def _record(self, events):
+        self.events.extend(events)
+        self.alerts.extend(event for event in events if event["severity"] in {"warning", "high", "critical"})
 
     def tick(self, now_seconds):
-        return []
+        events = self.state.tick(now_seconds)
+        self._record(events)
+        return events
+
+    def snapshot(self, now_seconds):
+        return {
+            "quality": self.quality_snapshot(),
+            "alerts": sorted(self.alerts, key=lambda item: item["timestamp"], reverse=True),
+            "events": sorted(self.events, key=lambda item: item["timestamp"], reverse=True),
+        }
 
     def quality_snapshot(self):
         return {

@@ -148,8 +148,8 @@ def run():
                     event = None
                 else:
                     if intelligence is not None:
-                        quality, _events = intelligence.observe(event)
-                        event["intelligence"] = {"quality": quality}
+                        quality, events = intelligence.observe(event)
+                        event["intelligence"] = {"quality": quality, "events": events}
                     publish_event(producer, destination, key, event)
 
             # Invalid events are deliberately discarded. A valid event advances
