@@ -6,3 +6,6 @@ logs/
 *.log
 coverage/
 dist/
+__pycache__/
+*.py[cod]
+.venv/

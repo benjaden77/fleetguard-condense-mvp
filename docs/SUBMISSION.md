@@ -1,15 +1,17 @@
 # FleetGuard 参赛交付说明
 
-FleetGuard 帮车队管理员在同一页面确认车辆的位置、运行状态和上报时效，再按时间回看行程。实时接收接口、GPS 视图和历史回放可在本地运行。Condense 工作区的转换、输出和连续消息验证由下方部署步骤完成。
+FleetGuard 帮车队管理员在同一页面确认车辆的位置、运行状态和上报时效，再按时间回看行程。Python 本地服务提供实时接收接口、GPS 视图和历史回放。Condense 的转换也使用 Python，与本地服务共用遥测校验和字段转换。
+
+QuantDPS 工作区已创建 Python 应用草稿 `fleetguard-telemetry-py`。转换器源码与构建文件随项目交付，Condense 上的构建、发布和向看板送达待验证。
 
 ## 数据流
 
 ```mermaid
 flowchart LR
-  subgraph condense[Condense 工作区 · 待部署验证]
+  subgraph condense[Condense QuantDPS 工作区]
     sim[Data Simulator Test_1] --> raw[Kafka quantdps_monitor]
-    raw --> transform[筛选车辆遥测与转换字段]
-    transform --> output[团队输出 Topic]
+    raw -.-> transform[Python 自定义转换]
+    transform -.-> output[团队输出 Topic]
   end
   subgraph fleet[FleetGuard 实时模式]
     ingest[HTTP POST 接收] --> history[(JSONL 历史)]
@@ -20,14 +22,36 @@ flowchart LR
   test[本地合成遥测] --> ingest
 ```
 
-实线表示每个环境内部的依赖。虚线表示待完成的工作区连接。历史日志 `logs` 模式和合成 `demo` 模式可按 [README](../README.md) 独立复现。
+实线表示已观察到的源配置与可运行的本地接收流程。虚线表示尚待端到端验证的连接。历史日志 `logs` 模式和合成 `demo` 模式可按 [README](../README.md) 独立复现。
 
 ## 在 Condense 联调
 
-1. 在团队工作区运行 Data Simulator `Test_1`，订阅 `quantdps_monitor` 并观察多个车辆 ID 和持续递增的事件时间。以实际 Kafka 消息值确认 JSON 结构、Topic 权限、保留期限、分区和消费者组设置。控制台生成日志可以用于分析样本，连续订阅用于验证传输。
-2. 在 Condense 管道中配置团队的清洗与转换步骤。筛选 `fleet_telemetry` 记录，校验车辆 ID、事件时间和 GPS 数值范围，保留车速、点火、航向与上报精度。将转换后的事件写到团队获准使用的输出 Topic。[Condense 管道配置](https://docs.zeliot.in/condense/condense-app-getting-started/pipelines)
-3. 使用 [README 的实时模式](../README.md#实时模式) 启动 FleetGuard。若工作区允许 HTTPS 输出携带 JSON 消息值和 `Authorization: Bearer …` 请求头，将输出指向可达的 HTTPS 接收地址。当前本地服务绑定 `127.0.0.1`，远程输出需要已授权的 HTTPS 入口转发到本地服务。若工作区输出连接器无法配置请求头，使用获准访问工作区的 Kafka 接入主机执行下一节命令。[Condense HTTPS 输出连接器](https://docs.zeliot.in/condense/connectors-in-condense/available-connectors)
-4. 用模拟器新事件验证页面出现车辆且事件时间持续变化，暂停上报后等待车辆达到过期阈值，再恢复上报。载入一段轨迹并检查时间顺序。重启 FleetGuard 后用同一个日志目录确认历史仍可查询。记录验证日期、数据点数、异常情况和处理结果。
+在 QuantDPS 工作区已确认 Data Simulator `Test_1` 显示 `Running`，输出配置为 `quantdps_monitor`，实时预览出现新的 `fleet_telemetry` v1.0 事件。Python 转换正在准备部署，输出消息和 FleetGuard 页面尚待联调。
+
+1. 在工作区确认 Kafka broker、认证机制、源 Topic 读权限、团队消费组权限和独立输出 Topic 写权限。转换的输入使用 `quantdps_monitor`，输出使用团队已有且获准写入的 Topic。
+2. 在 Condense **Applications** 从团队授权的 Git 仓库和分支创建 **Custom Transform**。把仓库根目录设为 Docker 构建上下文，并指定 `condense/Dockerfile`。若界面只接受根目录的 `Dockerfile`，复制该文件到工作区项目根目录，并保留 `condense/worker.py`、`condense/requirements.txt`、`fleetguard/__init__.py` 和 `fleetguard/telemetry.py` 的原目录结构。从仓库根目录复核镜像构建命令如下。[Condense Applications](https://docs.zeliot.in/condense/condense-app-getting-started/applications)
+
+   ```bash
+   docker build -f condense/Dockerfile -t fleetguard-transform .
+   ```
+
+3. 在 Condense 配置下面的运行环境变量。敏感值使用工作区的密钥配置。执行 **Build Application**，成功后由有权限的成员 **Publish Application**，再从管道编辑器 **Add Transform → Custom** 选已发布的版本部署。部署参数需要与实际 Kafka Topic 匹配。[Condense 管道配置](https://docs.zeliot.in/condense/condense-app-getting-started/pipelines)
+4. 在团队输出 Topic 的消息预览中确认新记录不断出现，检视 `vehicleId`、`timestamp`、`latitude`、`longitude` 和可用的车速、点火、航向与上报精度。工作进程仅记录处理计数和简要错误。有效记录在输出 broker 确认后才提交输入位点。重启后可能重投，FleetGuard 会按车辆及事件时间合并记录。
+5. 按 [README 的实时模式](../README.md#实时模式) 启动 FleetGuard。若工作区可用的 HTTPS 输出连接器接受 JSON 消息值和 `Authorization: Bearer …` 请求头，将输出指向可达的 HTTPS 接收地址。本地服务绑定 `127.0.0.1`，远程调用需要能够访问该服务的团队 HTTPS 入口。也可以从获准访问团队 Kafka 的机器运行下一节命令。[Condense 输出连接器](https://docs.zeliot.in/condense/condense-app-getting-started/connectors)
+6. 用模拟器新事件验证页面出现车辆且事件时间持续更新。暂停上报，等待车辆达到过期阈值，再恢复上报。载入一段轨迹并检查时间顺序。重启 FleetGuard 后用同一个日志目录确认历史仍可查询。记录工作区、管道版本、输出 Topic、验证时间和接收结果。
+
+| 环境变量 | 部署值 |
+| --- | --- |
+| `KAFKA_BROKERS` | 团队 Kafka broker 地址，多个地址用逗号分隔 |
+| `KAFKA_INPUT_TOPIC` | `quantdps_monitor` |
+| `KAFKA_OUTPUT_TOPIC` | 团队有写权限的现有输出 Topic，须与输入不同 |
+| `KAFKA_GROUP_ID` | 团队为此转换分配的消费组 |
+| `KAFKA_SASL_MECHANISM` | 与团队配置一致的 `PLAIN`、`SCRAM-SHA-256` 或 `SCRAM-SHA-512` |
+| `KAFKA_USERNAME`、`KAFKA_PASSWORD` | 工作区密钥配置中的 Kafka 用户和密码 |
+| `KAFKA_CA_BASE64` | 可选。自签或私有 CA 时，使用 Base64 编码的 PEM CA 证书 |
+| `KAFKA_OFFSET_RESET` | 可选。新消费组默认 `latest`，从可用历史开始时设为 `earliest` |
+
+转换使用 Python 3.12 和固定版本的 Confluent Kafka 客户端。Kafka 连接使用 `SASL_SSL`，验证证书及 broker 主机名。[Confluent Kafka 客户端配置](https://docs.confluent.io/platform/current/clients/librdkafka/html/md_CONFIGURATION.html)
 
 ### Kafka 命令示例
 
@@ -38,7 +62,7 @@ read -rsp 'FleetGuard 接入令牌: ' FLEET_INGEST_TOKEN
 export FLEET_INGEST_TOKEN
 export FLEET_INGEST_URL=http://127.0.0.1:3000/api/telemetry
 kcat -C -u -F "$FLEET_KAFKA_CONFIG" -t "$FLEET_KAFKA_TOPIC" -o end -f '%s\n' \
-  | node scripts/stream-to-fleet.mjs
+  | python -m scripts.stream_to_fleet
 ```
 
 此命令从当前末尾开始，便于观察新的遥测。正式运行时需额外确定消费位点保存和重启补读方案。若工作区输出带 Kafka 封装、消息为多行 JSON 或另有字段映射，先将消息值整理为单行 JSON 后交给接入程序。
@@ -69,6 +93,6 @@ curl --fail-with-body http://127.0.0.1:3000/api/telemetry \
 
 ## 待补资料
 
-- **运行证据**　目前原始样本有 5 辆车、36 条记录和约 17 秒的覆盖范围，其中 9 条与同车其他记录的时间戳冲突。需要持续数据、事件 ID 或序列号、采样间隔、有效的输出 Topic，以及端到端延迟与恢复记录。
+- **运行证据**　目前原始样本有 5 辆车、36 条记录和约 17 秒的覆盖范围，其中 9 条与同车其他记录的时间戳冲突。需确认事件 ID 或序列号、采样间隔和团队输出 Topic，并在联调后记录端到端延迟与恢复表现。
 - **状态证据**　现有样本均为点火开启。补充熄火停车、长时间怠速、低速行驶和故意断流的样本后可校准状态与过期阈值。
 - **基础资料**　需要车辆主数据、车辆与设备映射、数据保留期限及历史查询时间范围。后续若加入 ETA 或派车，还需运输任务、目的地、路线和实际到达时间，以及车辆载重、容量和可用性。

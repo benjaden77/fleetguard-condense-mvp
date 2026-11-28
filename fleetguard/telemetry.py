@@ -1,0 +1,156 @@
+"""Validate and index the FleetGuard and Condense telemetry formats."""
+
+import math
+import re
+from datetime import UTC, datetime, timedelta
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-5][0-9])"
+)
+_INVALID_ID = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+_INVALID_UNICODE = re.compile(r"[\ud800-\udfff]")
+
+
+def parse_timestamp(value):
+    """Return seconds since the Unix epoch for a timestamp with an explicit offset."""
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        raise ValueError("expected an ISO 8601 timestamp with a timezone")
+    try:
+        instant = datetime.fromisoformat(value).astimezone(UTC)
+    except (ValueError, OverflowError) as error:
+        raise ValueError("invalid ISO 8601 timestamp") from error
+    return (instant - _EPOCH).total_seconds()
+
+
+def iso_timestamp(epoch_seconds):
+    return (_EPOCH + timedelta(seconds=epoch_seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _coalesce(value, fallback):
+    return fallback if value is None else value
+
+
+def _finite_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def normalize_event(record):
+    if not isinstance(record, dict):
+        return None
+    if record.get("event_type", "fleet_telemetry") != "fleet_telemetry":
+        return None
+    if record.get("schema_version", "1.0") != "1.0":
+        return None
+
+    gps = record.get("gps")
+    if not isinstance(gps, dict):
+        gps = {}
+    vehicle_id = _coalesce(record.get("vehicleId"), record.get("asset_id"))
+    if not isinstance(vehicle_id, str) or len(vehicle_id) > 128 or _INVALID_ID.search(vehicle_id):
+        return None
+    vehicle_id = vehicle_id.strip()
+    if vehicle_id in ("", ".", ".."):
+        return None
+
+    vehicle_name = _coalesce(record.get("vehicleName"), record.get("make_model"))
+    if isinstance(vehicle_name, str):
+        vehicle_name = _INVALID_UNICODE.sub("\ufffd", vehicle_name.strip()[:120]) or None
+    else:
+        vehicle_name = None
+    latitude = _coalesce(record.get("latitude"), gps.get("latitude"))
+    longitude = _coalesce(record.get("longitude"), gps.get("longitude"))
+    speed = _coalesce(record.get("speedKmh"), record.get("speed_kmh"))
+    ignition = _coalesce(record.get("ignition"), record.get("ignition_on"))
+    accuracy = _coalesce(record.get("accuracyM"), gps.get("accuracy_m"))
+    heading = _coalesce(record.get("headingDeg"), record.get("heading_deg"))
+
+    if not _finite_number(latitude) or abs(latitude) > 90:
+        return None
+    if not _finite_number(longitude) or abs(longitude) > 180:
+        return None
+    if speed is not None and (not _finite_number(speed) or speed < 0):
+        return None
+    if ignition is not None and type(ignition) is not bool:
+        return None
+    try:
+        timestamp = iso_timestamp(parse_timestamp(record.get("timestamp")))
+    except ValueError:
+        return None
+
+    return {
+        "vehicleId": vehicle_id,
+        "vehicleName": vehicle_name,
+        "timestamp": timestamp,
+        "latitude": latitude,
+        "longitude": longitude,
+        "speedKmh": speed,
+        "ignition": ignition,
+        "accuracyM": accuracy if _finite_number(accuracy) and accuracy >= 0 else None,
+        "headingDeg": heading % 360 if _finite_number(heading) and 0 <= heading <= 360 else None,
+    }
+
+
+def _vehicle_status(event):
+    speed = event["speedKmh"]
+    ignition = event["ignition"]
+    if speed is not None and speed >= 2:
+        return "moving"
+    if ignition is False:
+        return "parked"
+    if ignition is True and speed is not None:
+        return "idling"
+    return "unknown"
+
+
+def index_events(events):
+    """Keep the last occurrence at each vehicle's event timestamp."""
+    by_vehicle = {}
+    total = duplicates = conflicts = 0
+    for event in events:
+        track = by_vehicle.setdefault(event["vehicleId"], {})
+        timestamp = event["timestamp"]
+        earlier = track.get(timestamp)
+        if earlier is None:
+            total += 1
+        else:
+            duplicates += 1
+            conflicts += event != earlier
+        track[timestamp] = event
+
+    tracks = {
+        vehicle_id: [
+            {**track[timestamp], "status": _vehicle_status(track[timestamp])}
+            for timestamp in sorted(track)
+        ]
+        for vehicle_id, track in by_vehicle.items()
+    }
+    return {
+        "tracks": tracks,
+        "totalRecords": total,
+        "duplicateRecords": duplicates,
+        "conflictingRecords": conflicts,
+    }
+
+
+def _vehicle_sort_key(vehicle_id):
+    return tuple(
+        int(part) if index % 2 else part.casefold()
+        for index, part in enumerate(re.split(r"([0-9]+)", vehicle_id))
+    )
+
+
+def latest_vehicles(tracks, now_seconds, stale_ms):
+    vehicles = []
+    for vehicle_id in sorted(tracks, key=_vehicle_sort_key):
+        event = tracks[vehicle_id][-1]
+        age_seconds = now_seconds - parse_timestamp(event["timestamp"])
+        vehicles.append({**event, "stale": age_seconds >= stale_ms / 1000})
+    return vehicles
