@@ -26,26 +26,39 @@ flowchart LR
 
 ## 在 Condense 联调
 
-在 QuantDPS 工作区已确认 Data Simulator `Test_1` 显示 `Running`，输出配置为 `quantdps_monitor`，实时预览出现新的 `fleet_telemetry` v1.0 事件。Python 转换正在准备部署，输出消息和 FleetGuard 页面尚待联调。
+从 [Condense 工作区](https://app.condense.io/home)进入 **QuantDPS**。已有 Data Simulator `Test_1` 和 Python 应用草稿 `fleetguard-telemetry-py`。部署前从此 GitHub 仓库下载源码 ZIP 并解压，或打开已有的本地仓库。需要团队 Kafka 连接资料、输入 Topic 读权限、输出 Topic 写权限和消费组权限。
 
-1. 在工作区确认 Kafka broker、认证机制、源 Topic 读权限、团队消费组权限和独立输出 Topic 写权限。转换的输入使用 `quantdps_monitor`，输出使用团队已有且获准写入的 Topic。
-2. 在 Condense **Applications** 从团队授权的 Git 仓库和分支创建 **Custom Transform**。把仓库根目录设为 Docker 构建上下文，并指定 `condense/Dockerfile`。若界面只接受根目录的 `Dockerfile`，复制该文件到工作区项目根目录，并保留 `condense/worker.py`、`condense/requirements.txt`、`fleetguard/__init__.py` 和 `fleetguard/telemetry.py` 的原目录结构。从仓库根目录复核镜像构建命令如下。[Condense Applications](https://docs.zeliot.in/condense/condense-app-getting-started/applications)
+### 1. 验证输入 Topic
 
-   ```bash
-   docker build -f condense/Dockerfile -t fleetguard-transform .
-   ```
+1. 进入 **Pipelines → Test_1 → Logs**，在 **Preview Logs** 点播放。确认出现带近期 `timestamp` 的 `fleet_telemetry` v1.0 遥测。在 **Environment Variables** 确认 **Output Topic** 是 `quantdps_monitor`。
+2. 打开 [Kafka Messaging](https://kafka-sandbox.condense.io/kafka/messages)，切到 **Live subscription**。选择 `quantdps_monitor`，填写团队允许的独立预览消费组，例如 `quantdps_fleetguard_preview`，然后点 **Subscribe**。看到消息计数增加并且事件时间变化，输入端即通过。预览完成后点 **Unsubscribe**。
 
-3. 在 Condense 配置下面的运行环境变量。敏感值使用工作区的密钥配置。执行 **Build Application**，成功后由有权限的成员 **Publish Application**，再从管道编辑器 **Add Transform → Custom** 选已发布的版本部署。部署参数需要与实际 Kafka Topic 匹配。[Condense 管道配置](https://docs.zeliot.in/condense/condense-app-getting-started/pipelines)
-4. 在团队输出 Topic 的消息预览中确认新记录不断出现，检视 `vehicleId`、`timestamp`、`latitude`、`longitude` 和可用的车速、点火、航向与上报精度。工作进程仅记录处理计数和简要错误。有效记录在输出 broker 确认后才提交输入位点。重启后可能重投，FleetGuard 会按车辆及事件时间合并记录。
-5. 按 [README 的实时模式](../README.md#实时模式) 启动 FleetGuard。若工作区可用的 HTTPS 输出连接器接受 JSON 消息值和 `Authorization: Bearer …` 请求头，将输出指向可达的 HTTPS 接收地址。本地服务绑定 `127.0.0.1`，远程调用需要能够访问该服务的团队 HTTPS 入口。也可以从获准访问团队 Kafka 的机器运行下一节命令。[Condense 输出连接器](https://docs.zeliot.in/condense/condense-app-getting-started/connectors)
-6. 用模拟器新事件验证页面出现车辆且事件时间持续更新。暂停上报，等待车辆达到过期阈值，再恢复上报。载入一段轨迹并检查时间顺序。重启 FleetGuard 后用同一个日志目录确认历史仍可查询。记录工作区、管道版本、输出 Topic、验证时间和接收结果。
+已看到 `Test_1` 显示 **Running**、日志生成新事件，且 Kafka 列表中有 `quantdps_monitor` 和 `quantdps_version_1`。检查时 `quantdps_monitor` 的实时订阅显示 0 条，因此仍需验证模拟器向 Kafka 持续送达。若预览一直为 0，请核对当前 Kafka 集群与模拟器连接的是同一 broker，确认输出 Topic 和消费组权限，再查看模拟器是否有发布错误。
+
+### 2. 上传 Python 转换器
+
+进入 **Applications → In Drafts → `fleetguard-telemetry-py`**。在左侧 **Explorer** 操作，把仓库中的五个文件上传到对应位置。
+
+| Condense Explorer 的上传位置 | 在本机选择的仓库文件 |
+| --- | --- |
+| `WORKSPACE` 根目录 | [`condense/Dockerfile`](../condense/Dockerfile) |
+| `WORKSPACE/condense/` | [`condense/worker.py`](../condense/worker.py)、[`condense/requirements.txt`](../condense/requirements.txt) |
+| `WORKSPACE/fleetguard/` | [`fleetguard/__init__.py`](../fleetguard/__init__.py)、[`fleetguard/telemetry.py`](../fleetguard/telemetry.py) |
+
+1. 右键 **Explorer** 中工作区的空白处，选择 **Upload…**，在文件选择器中打开 `condense/Dockerfile`。
+2. 在 `WORKSPACE` 下通过 **New Folder…** 创建 `condense` 和 `fleetguard`。分别右键两个目录，选择 **Upload…** 上传表中的文件。
+3. 展开左侧文件树核对上表中的五个文件。根目录的文件名应为 **`Dockerfile`**。只在编辑器标签页里看到文件时，回到 **Explorer → Upload…** 导入工作区。
+
+### 3. 配置、构建和部署
+
+在草稿的 **Add Variables** 声明下表的运行环境变量，在部署表单中填写实际值。密码等敏感值存入 Condense 的密钥配置。输出可选团队已授权写入的 `quantdps_version_1`，请先确认它用于本次转换并允许写入。
 
 | 环境变量 | 部署值 |
 | --- | --- |
 | `KAFKA_BROKERS` | 团队 Kafka broker 地址，多个地址用逗号分隔 |
 | `KAFKA_INPUT_TOPIC` | `quantdps_monitor` |
 | `KAFKA_OUTPUT_TOPIC` | 团队有写权限的现有输出 Topic，须与输入不同 |
-| `KAFKA_GROUP_ID` | 团队为此转换分配的消费组 |
+| `KAFKA_GROUP_ID` | 团队给转换器授权的独立消费组，例如 `quantdps_fleetguard_transform` |
 | `KAFKA_SASL_MECHANISM` | 与团队配置一致的 `PLAIN`、`SCRAM-SHA-256` 或 `SCRAM-SHA-512` |
 | `KAFKA_USERNAME`、`KAFKA_PASSWORD` | 工作区密钥配置中的 Kafka 用户和密码 |
 | `KAFKA_CA_BASE64` | 可选。自签或私有 CA 时，使用 Base64 编码的 PEM CA 证书 |
@@ -53,12 +66,57 @@ flowchart LR
 
 转换使用 Python 3.12 和固定版本的 Confluent Kafka 客户端。Kafka 连接使用 `SASL_SSL`，验证证书及 broker 主机名。[Confluent Kafka 客户端配置](https://docs.confluent.io/platform/current/clients/librdkafka/html/md_CONFIGURATION.html)
 
-### Kafka 命令示例
+1. 在编辑器右上角进入 **Publish Application**，按向导完成镜像构建。被要求填写名称和版本时，可用 `fleetguard-telemetry` 和 `0.1.0`。在构建日志确认镜像成功生成。
+2. 发布类型选 **Custom Transform**。如果发布操作不可用，请确认当前工作区角色为 **Admin** 或 **Maintainer**。[Condense 应用发布文档](https://docs.zeliot.in/condense/condense-app-getting-started/applications)
+3. 回到 **Pipelines → Add → Transform → Custom**，选已发布的版本，核对实际环境变量后部署。打开转换节点的日志，检查是否出现 `Routed telemetry events`。[Condense 管道文档](https://docs.zeliot.in/condense/condense-app-getting-started/pipelines)
+4. 再进 **Kafka Messaging → Live subscription**，订阅输出 Topic。看到新的 `vehicleId`、`timestamp`、`latitude`、`longitude` 即通过转换验收。有效记录在输出 broker 确认后才提交输入位点。重投记录会在 FleetGuard 按车辆及事件时间合并。
+
+从本地仓库根目录复核镜像时，可运行 `docker build -f condense/Dockerfile -t fleetguard-transform .`。在 Condense 构建时，工作区根目录需有 `Dockerfile`。
+
+### 4. 将输出接到 FleetGuard 看板
+
+在本机打开 PowerShell 7.1+，进入仓库根目录，启动 Python 接收服务。接入令牌可用 `python -c "import secrets; print(secrets.token_hex(32))"` 生成一次。两个终端输入同一令牌。
+
+```powershell
+$env:FLEET_MODE = 'live'
+$env:FLEET_LOG_DIR = '.\logs\condense'
+$env:FLEET_INGEST_TOKEN = Read-Host '输入本地接入令牌' -MaskInput
+python server.py
+```
+
+另开一个 PowerShell 窗口并进入同一仓库目录。本机应能运行 `kcat -V`，并持有团队授权读取输出 Topic 的 Kafka 客户端配置文件。
+
+```powershell
+$env:FLEET_INGEST_TOKEN = Read-Host '输入与服务端相同的接入令牌' -MaskInput
+$env:FLEET_KAFKA_CONFIG = Read-Host '输入本机 kcat 配置文件路径'
+$env:FLEET_KAFKA_TOPIC = Read-Host '输入已部署的输出 Topic'
+$env:FLEET_INGEST_URL = 'http://127.0.0.1:3000/api/telemetry'
+kcat -C -u -F "$env:FLEET_KAFKA_CONFIG" -t "$env:FLEET_KAFKA_TOPIC" -o end -f '%s\n' |
+    python -m scripts.stream_to_fleet
+```
+
+打开[车队看板](http://127.0.0.1:3000)，确认 **本次接收** 数字持续增加，随后选择一辆车载入近期轨迹。演示时可用暂停上报和恢复上报验证 **待更新** 提示。记录工作区、转换器版本、输出 Topic 和验证时间。用 `--demo` 验证的范围是本地接收与回放。
+
+如果团队已有 Condense 可访问的 HTTPS 接收端，也可通过工作区的 HTTPS 输出连接器向 `/api/telemetry` 发送 JSON 和 `Authorization: Bearer …` 请求头。本地的 `127.0.0.1` 由本机转发命令使用。[Condense 输出连接器文档](https://docs.zeliot.in/condense/condense-app-getting-started/connectors)
+
+### 常见卡点
+
+| 看到的现象 | 先检查 |
+| --- | --- |
+| 构建日志显示 `COPY ... not found` | 根目录的 `Dockerfile` 和两个子目录中的四个文件是否出现在 Explorer |
+| Kafka 显示认证或授权错误 | Broker 地址、认证机制、证书及输入读、输出写、消费组权限。Broker 地址来自团队 Kafka 连接配置 |
+| 新消费组订阅后暂时没有消息 | 默认从最新位点等待新事件，先确认 `Test_1` 仍在产生数据。`earliest` 仅用于没有已提交位点的消费组 |
+| 输出 Topic 有消息，看板接收仍为 0 | 确认 `FLEET_MODE=live`、令牌一致、转发使用输出 Topic。接口返回 `202` 表示已经写入 |
+
+### Bash 命令示例
 
 以下 Bash 示例在 Kafka 客户端和 FleetGuard 间转发新消息。将 `FLEET_KAFKA_CONFIG` 指向本机上由团队授权的 `kcat` 配置文件，配置中填写实际 broker、认证机制、证书和权限。`FLEET_KAFKA_TOPIC` 设置为团队输出 Topic。仅订阅原始 Topic 做验证时可将它设为 `quantdps_monitor`。令牌、Kafka 配置及工作区凭据保存在本地或部署环境的密钥管理中。[kcat 用法](https://github.com/edenhill/kcat#examples)
 
 ```bash
 read -rsp 'FleetGuard 接入令牌: ' FLEET_INGEST_TOKEN
+printf '\n'
+read -rp '本机 kcat 配置文件路径: ' FLEET_KAFKA_CONFIG
+read -rp '已部署的输出 Topic: ' FLEET_KAFKA_TOPIC
 export FLEET_INGEST_TOKEN
 export FLEET_INGEST_URL=http://127.0.0.1:3000/api/telemetry
 kcat -C -u -F "$FLEET_KAFKA_CONFIG" -t "$FLEET_KAFKA_TOPIC" -o end -f '%s\n' \

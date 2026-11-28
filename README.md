@@ -1,6 +1,8 @@
 # FleetGuard
 
-FleetGuard 是面向车队管理员和调度员的实时追踪工作台，对应 CONFIGURE 2026 的 **Fleet Management and Tracking** 赛题。持续接收车辆遥测，在 GPS 视图查看最新位置、车辆运行状态和历史轨迹。部署步骤、数据流图和演示流程见 [参赛交付说明](docs/SUBMISSION.md)。[赛题与参赛要求](https://www.condense.io/configure-2026)
+FleetGuard 是面向车队管理员和调度员的实时追踪工作台，对应 CONFIGURE 2026 的 **Fleet Management and Tracking** 赛题。持续接收车辆遥测，在 GPS 视图查看最新位置、车辆运行状态和历史轨迹。[赛题与参赛要求](https://www.condense.io/configure-2026)
+
+**从 QuantDPS 草稿开始部署**，按[从 Condense 到看板的操作步骤](docs/SUBMISSION.md#在-condense-联调)导入 Python 转换器、发布并验证实时数据。完整材料见[参赛交付说明](docs/SUBMISSION.md)。
 
 ## 实时模式
 
