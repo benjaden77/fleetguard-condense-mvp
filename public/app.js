@@ -327,7 +327,7 @@ async function refreshFleet() {
   ui.refresh.disabled = true;
   const previousFleet = state.fleet;
   try {
-    state.fleet = await requestJson('/api/fleet', AbortSignal.timeout(10_000));
+    state.fleet = await requestJson('./api/fleet', AbortSignal.timeout(10_000));
     state.fleetReceivedAt = performance.now();
     state.failed = false;
     if (!selectedVehicle()) state.selectedId = '';
@@ -435,7 +435,7 @@ async function loadTrack(event) {
   try {
     const query = params.size ? `?${params}` : '';
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
-    const result = await requestJson(`/api/vehicles/${encodeURIComponent(id)}/track${query}`, signal);
+    const result = await requestJson(`./api/vehicles/${encodeURIComponent(id)}/track${query}`, signal);
     if (controller.signal.aborted) return;
     if (!result.points.length) {
       setNotice(ui.trackNotice, '此时间范围内没有 GPS 采样点。');
