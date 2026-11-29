@@ -6,11 +6,12 @@ import urllib.error
 
 from pathlib import Path
 from http.server import (
-    SimpleHTTPRequestHandler,
+    BaseHTTPRequestHandler,
     ThreadingHTTPServer,
 )
-from urllib.parse import urlsplit
 
+from fleetguard.planning_english import localize_legacy_planning_view
+from fleetguard.public_mount import mounted_target, public_asset, public_base_path
 from fleetguard.dispatch_proxy import (
     DISPATCH_READ_PATH,
     OPTIMIZATION_EVENTS,
@@ -22,7 +23,7 @@ from fleetguard.dispatch_proxy import (
 
 
 ROOT = Path(__file__).resolve().parent
-PUBLIC = ROOT / "public"
+PUBLIC = (ROOT / "public").resolve()
 
 CLOUD_URL = os.environ.get(
     "FLEET_CLOUD_URL", ""
@@ -32,22 +33,7 @@ HOST = "127.0.0.1"
 PORT = 3000
 
 
-class FleetGuardHandler(SimpleHTTPRequestHandler):
-
-    extensions_map = {
-        **SimpleHTTPRequestHandler.extensions_map,
-        ".js": "application/javascript",
-        ".css": "text/css",
-        ".html": "text/html",
-    }
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(
-            *args,
-            directory=str(PUBLIC),
-            **kwargs,
-        )
-
+class FleetGuardHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         # Keep periodic refresh logs quiet.
         pass
@@ -67,29 +53,41 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
         self.send_raw_json(status, body)
 
     def send_raw_json(self, status, body):
+        self.send_content(status, body, "application/json; charset=utf-8")
+
+    def send_content(self, status, body, content_type):
         self.send_response(status)
-        self.send_header(
-            "Content-Type",
-            "application/json; charset=utf-8",
-        )
+        self.send_header("Content-Type", content_type)
         self.send_header(
             "Content-Length", str(len(body))
         )
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def serve_dispatch(self, target):
         if not is_https_dispatch_base(CLOUD_URL):
-            return self.send_json(503, {"error": "派单服务需要已配置的 HTTPS 云端地址"})
+            return self.send_json(503, {"error": "Dispatch and planning require a configured HTTPS cloud address."})
         status, body = forward_dispatch(self, CLOUD_URL, target, timeout=8)
+        if 200 <= status < 300 and target.path in {OPTIMIZATION_PATH, OPTIMIZATION_EVENTS}:
+            return self.send_json(status, localize_legacy_planning_view(json.loads(body)))
         return self.send_raw_json(status, body)
 
-    def do_GET(self):
+    def serve_request(self):
+        prefix = getattr(self.server, "public_base_path", "")
+        try:
+            target, redirect = mounted_target(self.path, prefix)
+        except ValueError:
+            return self.send_json(400, {"error": "The request path is invalid."})
+        if redirect:
+            self.send_response(308)
+            self.send_header("Location", redirect)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
-        target = urlsplit(self.path)
         path = target.path
-
-        if path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
+        if self.command == "GET" and path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
             return self.serve_dispatch(target)
 
         # Local service health check.
@@ -104,7 +102,7 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
         expected_key = {"/api/fleet": "vehicles", "/api/intelligence": "quality"}.get(path)
         if re.fullmatch(r"/api/vehicles/[^/]+/track", path):
             expected_key = "points"
-        if expected_key:
+        if expected_key and self.command == "GET":
             remote_url = CLOUD_URL + path
 
             if target.query:
@@ -169,19 +167,31 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # Serve local HTML, CSS and JavaScript.
-        super().do_GET()
+        try:
+            asset = public_asset(PUBLIC, target.path, prefix)
+        except ValueError:
+            return self.send_error(400)
+        except PermissionError:
+            return self.send_error(403)
+        if asset is None:
+            return self.send_error(404)
+        content, mime_type = asset
+        return self.send_content(200, content, mime_type)
+
+    def do_GET(self):
+        self.serve_request()
+
+    def do_HEAD(self):
+        self.serve_request()
 
     def do_POST(self):
-        target = urlsplit(self.path)
-        if is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS:
+        try:
+            target, redirect = mounted_target(self.path, getattr(self.server, "public_base_path", ""))
+        except ValueError:
+            return self.send_json(400, {"error": "The request path is invalid."})
+        if redirect is None and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS):
             return self.serve_dispatch(target)
-        self.send_json(405, {
-            "error": "Read-only visualization service",
-        })
-
-    def list_directory(self, path):
-        self.send_error(403)
+        self.send_json(405, {"error": "This write endpoint is unavailable."})
 
 
 def main():
@@ -189,10 +199,9 @@ def main():
     if not PUBLIC.is_dir():
         raise RuntimeError("public directory not found")
 
-    if not CLOUD_URL.startswith("https://"):
-        raise RuntimeError(
-            "Please set FLEET_CLOUD_URL first."
-        )
+    if not is_https_dispatch_base(CLOUD_URL):
+        raise RuntimeError("Set FLEET_CLOUD_URL to an HTTPS cloud address.")
+    prefix = public_base_path(os.environ.get("FLEET_PUBLIC_BASE_PATH", ""))
 
     print("=" * 55)
     print("FleetGuard Local Visualization")
@@ -208,6 +217,7 @@ def main():
         (HOST, PORT),
         FleetGuardHandler,
     ) as server:
+        server.public_base_path = prefix
 
         try:
             server.serve_forever()

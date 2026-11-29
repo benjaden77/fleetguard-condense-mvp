@@ -1,6 +1,5 @@
 """Normalize sandbox Kafka telemetry and publish it for FleetGuard consumers."""
 
-import base64
 import json
 import os
 import re
@@ -13,6 +12,7 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 from condense.planning_stream import PlanningStream
 from condense.routing import Destinations, invalid_route, telemetry_routes, timer_route
 from fleetguard.intelligence import FleetIntelligence
+from fleetguard.kafka_security import kafka_connection_settings
 from fleetguard.planning import PlanningError, RemotePlanning, planning_from_env
 from fleetguard.settings import intelligence_options
 from fleetguard.telemetry import normalize_event
@@ -39,33 +39,17 @@ def kafka_topic(name, *, optional=False):
 
 
 def kafka_settings():
-    brokers = [broker.strip() for broker in required("KAFKA_BROKERS").split(",")]
-    if not all(brokers):
-        raise WorkerError("KAFKA_BROKERS must contain a comma-separated list of broker addresses.")
-    mechanism = required("KAFKA_SASL_MECHANISM").strip().upper()
-    if mechanism not in {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}:
-        raise WorkerError("KAFKA_SASL_MECHANISM must be PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512.")
-
-    settings = {
-        "bootstrap.servers": ",".join(brokers),
+    try:
+        settings = kafka_connection_settings(os.environ, required)
+    except ValueError as error:
+        raise WorkerError(str(error)) from None
+    return {
+        **settings,
         "client.id": "fleetguard-telemetry",
-        "security.protocol": "SASL_SSL",
-        "enable.ssl.certificate.verification": True,
-        "ssl.endpoint.identification.algorithm": "https",
-        "sasl.mechanism": mechanism,
-        "sasl.username": required("KAFKA_USERNAME"),
-        "sasl.password": required("KAFKA_PASSWORD"),
         "allow.auto.create.topics": False,
         "socket.timeout.ms": 10000,
         "log_level": 0,
     }
-    ca = os.environ.get("KAFKA_CA_BASE64")
-    if ca:
-        try:
-            settings["ssl.ca.pem"] = base64.b64decode(ca.strip(), validate=True).decode("ascii")
-        except ValueError:
-            raise WorkerError("KAFKA_CA_BASE64 must contain a Base64-encoded PEM certificate.") from None
-    return settings
 
 
 def telemetry_from(payload):

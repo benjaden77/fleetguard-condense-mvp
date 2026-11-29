@@ -28,10 +28,10 @@ class PlanningStream:
 
     def business(self, payload):
         if payload is None or len(payload) > 16 * 1024:
-            raise PlanningError("业务消息超过允许大小")
+            raise PlanningError("The business message is missing or exceeds the 16 KiB limit.")
         try:
             event = json.loads(payload.decode("utf-8"))
         except (ValueError, RecursionError):
-            raise PlanningError("业务消息不是有效 UTF-8 JSON") from None
+            raise PlanningError("The business message must be valid UTF-8 JSON.") from None
         self.session.apply(event)
         return self.result(event["eventId"])

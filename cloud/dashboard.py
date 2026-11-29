@@ -1,5 +1,4 @@
 import json
-import mimetypes
 import os
 import re
 import secrets
@@ -13,15 +12,19 @@ import urllib.error
 
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit, unquote
+from urllib.parse import unquote
 
 from confluent_kafka import Consumer, KafkaException
 
+from fleetguard.kafka_security import kafka_connection_settings
+from fleetguard.public_mount import mounted_target, public_asset, public_base_path
 from fleetguard.dispatch_proxy import (DISPATCH_READ_PATH, OPTIMIZATION_EVENTS, OPTIMIZATION_PATH,
                                        forward_dispatch, is_dispatch_write)
 
 
 ROOT = Path(__file__).resolve().parent
+if not (ROOT / "server.py").is_file():
+    ROOT = ROOT.parent
 PUBLIC = (ROOT / "public").resolve()
 
 BACKEND = "http://127.0.0.1:3000"
@@ -68,8 +71,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def serve_request(self):
 
-        target = urlsplit(self.path)
-        path = unquote(target.path)
+        prefix = getattr(self.server, "public_base_path", "")
+        try:
+            target, redirect = mounted_target(self.path, prefix)
+            path = unquote(target.path, errors="strict")
+        except ValueError:
+            return self.send_error(400)
+        if redirect:
+            self.send_response(308)
+            self.send_header("Location", redirect)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         if self.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
             return self.serve_dispatch(target)
@@ -130,31 +143,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             return self.send_error(404)
 
-        # Serve only files within the public frontend directory.
-        relative = (
-            "index.html"
-            if path == "/"
-            else path.lstrip("/")
-        )
-
-        file_path = (PUBLIC / relative).resolve()
-
-        if not file_path.is_relative_to(PUBLIC):
+        try:
+            asset = public_asset(PUBLIC, target.path, prefix)
+        except PermissionError:
             return self.send_error(403)
-
-        if not file_path.is_file():
+        if asset is None:
             return self.send_error(404)
-
-        content_type = (
-            mimetypes.guess_type(str(file_path))[0]
-            or "application/octet-stream"
-        )
-
-        return self.respond(
-            200,
-            file_path.read_bytes(),
-            content_type,
-        )
+        content, mime_type = asset
+        return self.respond(200, content, mime_type)
 
     def do_GET(self):
         self.serve_request()
@@ -163,8 +159,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.serve_request()
 
     def do_POST(self):
-        target = urlsplit(self.path)
-        if is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS:
+        try:
+            target, redirect = mounted_target(self.path, getattr(self.server, "public_base_path", ""))
+        except ValueError:
+            return self.send_error(400)
+        if redirect is None and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS):
             return self.serve_dispatch(target)
         self.send_error(405)
 
@@ -183,7 +182,7 @@ def start_backend(token):
 
     env.update({
         "FLEET_MODE": "live",
-        "FLEET_LOG_DIR": "/app/logs/condense",
+        "FLEET_LOG_DIR": env.get("FLEET_LOG_DIR") or str(ROOT / "logs" / "condense"),
         "FLEET_INGEST_TOKEN": token,
         "FLEET_HOST": "127.0.0.1",
         "FLEET_PORT": "3000",
@@ -231,30 +230,10 @@ def wait_backend(process):
 # ============================================================
 
 def make_consumer():
-
-    protocol = required(
-        "KAFKA_SECURITY_PROTOCOL"
-    ).strip().upper()
-
-    mechanism = required(
-        "KAFKA_SASL_MECHANISM"
-    ).strip().upper()
-
-    if protocol not in {
-        "SASL_SSL",
-        "SASL_PLAINTEXT",
-    }:
-        raise RuntimeError("Invalid Kafka security protocol")
-
-    if mechanism not in {
-        "SCRAM-SHA-256",
-        "SCRAM-SHA-512",
-        "PLAIN",
-    }:
-        raise RuntimeError("Invalid SASL mechanism")
-
-    if protocol == "SASL_PLAINTEXT" and mechanism == "PLAIN":
-        raise RuntimeError("PLAIN requires TLS")
+    try:
+        settings = kafka_connection_settings(os.environ, required)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from None
 
     offset_reset = os.environ.get(
         "KAFKA_OFFSET_RESET",
@@ -265,11 +244,7 @@ def make_consumer():
         raise RuntimeError("Invalid offset reset policy")
 
     return Consumer({
-        "bootstrap.servers": required("KAFKA_BROKERS"),
-        "security.protocol": protocol,
-        "sasl.mechanism": mechanism,
-        "sasl.username": required("KAFKA_USERNAME"),
-        "sasl.password": required("KAFKA_PASSWORD"),
+        **settings,
         "group.id": required("KAFKA_GROUP_ID"),
         "client.id": "fleetguard-cloud-dashboard",
         "auto.offset.reset": offset_reset,
@@ -434,6 +409,7 @@ def main():
     print("FLEETGUARD_CLOUD_START | version=0.1.0", flush=True)
 
     try:
+        prefix = public_base_path(os.environ.get("FLEET_PUBLIC_BASE_PATH", ""))
 
         process = start_backend(token)
 
@@ -452,6 +428,7 @@ def main():
             ("0.0.0.0", port),
             GatewayHandler,
         )
+        gateway.public_base_path = prefix
 
         gateway_thread = threading.Thread(
             target=gateway.serve_forever,
