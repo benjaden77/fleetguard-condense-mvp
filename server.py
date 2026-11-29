@@ -1,6 +1,9 @@
+import hmac
 import json
 import os
 import re
+import sqlite3
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,10 +11,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleetguard.dashboard import DashboardIntelligence, public_point
 from fleetguard.demo import DemoSource
-from fleetguard.live_ingest import MAX_REQUEST_BYTES, LiveIngest, timestamp_now
+from fleetguard.dispatch import DispatchError, DispatchStore
+from fleetguard.dispatch_proxy import DISPATCH_READ_PATH, MAX_DISPATCH_JSON_BYTES
+from fleetguard.live_ingest import MAX_REQUEST_BYTES, LiveIngest, timestamp_now, valid_token
 from fleetguard.log_source import LogSource
 from fleetguard.settings import intelligence_options
-from fleetguard.telemetry import parse_timestamp
+from fleetguard.telemetry import iso_timestamp, parse_timestamp
 
 
 PUBLIC = Path(__file__).resolve().parent / "public"
@@ -25,6 +30,8 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 
     "/intelligence.js": ("intelligence.js", "text/javascript; charset=utf-8"),
+
+    "/dispatch.js": ("dispatch.js", "text/javascript; charset=utf-8"),
 
     "/gps-map.js": ("gps-map.js", "text/javascript; charset=utf-8"),
 
@@ -40,6 +47,13 @@ ASSETS = {
         "text/css; charset=utf-8"
     ),
 }
+DISPATCH_TASKS = "/api/dispatch/tasks"
+DISPATCH_ALERT = re.compile(r"/api/dispatch/alerts/([A-Za-z0-9_-]{1,64})")
+_DEMO_ZONES = [
+    {"id": "demo-depot", "name": "示範倉庫", "category": "stop", "latitude": 11.889, "longitude": 75.745, "radiusM": 400},
+    {"id": "demo-yard", "name": "示範轉運站", "category": "stop", "latitude": 11.899, "longitude": 75.754, "radiusM": 380},
+]
+
 TRACK_ROUTE = re.compile(r"/api/vehicles/([^/]+)/track")
 
 
@@ -76,12 +90,12 @@ class FleetHandler(BaseHTTPRequestHandler):
     def safe_request(self, handler):
         try:
             handler(urlsplit(self.path))
-        except RequestError as error:
+        except (RequestError, DispatchError) as error:
             self.close_connection = True
             self.send_json(error.status, {"error": str(error)})
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, sqlite3.Error) as error:
             print(f"FleetGuard request failed: {type(error).__name__}", flush=True)
             self.close_connection = True
             self.send_json(503, {"error": "车队数据暂时不可用，请检查日志目录和服务状态"})
@@ -94,22 +108,15 @@ class FleetHandler(BaseHTTPRequestHandler):
 
     def get_route(self, url):
         if url.path == "/api/fleet":
-            snapshot = self.server.source.snapshot()
-            now = time.time()
-            quality = {key: value for key, value in snapshot.items() if key not in {"tracks", "orderedEvents"}}
-            metadata = self.server.ingest.metadata() if self.server.ingest else {}
-            return self.send_json(200, {
-                "mode": self.server.mode,
-                "serverTime": timestamp_now(),
-                "refreshMs": self.server.refresh_ms,
-                "staleMs": self.server.stale_ms,
-                **quality,
-                **metadata,
-                "vehicles": self.server.intelligence.fleet(snapshot, now, self.server.stale_ms),
-            })
+            return self.send_json(200, self.server.fleet_response())
+
+        if url.path == DISPATCH_READ_PATH:
+            if url.query:
+                raise RequestError(400, "調度查詢不接受參數")
+            return self.send_dispatch()
 
         if url.path == "/api/intelligence":
-            return self.send_json(200, self.server.intelligence.snapshot(self.server.source.snapshot(), time.time()))
+            return self.send_json(200, self.server.intelligence_response())
 
         if track_route := TRACK_ROUTE.fullmatch(url.path):
             return self.send_track(track_route.group(1), url.query)
@@ -140,16 +147,18 @@ class FleetHandler(BaseHTTPRequestHandler):
         if start > end:
             raise RequestError(400, "请提供有效且依序排列的 ISO 8601 起止时间")
 
-        snapshot = self.server.source.snapshot()
-        points = snapshot["tracks"].get(vehicle_id)
-        if not points:
+        points = self.server.track_response(vehicle_id, params.get("trusted") == ["1"])
+        if points is None:
             return self.send_json(404, {"error": "未找到车辆"})
-        if params.get("trusted") == ["1"]:
-            points = self.server.intelligence.track(snapshot, vehicle_id, time.time())
         in_range = [public_point(point) for point in points if start <= parse_timestamp(point["timestamp"]) <= end]
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
     def post_route(self, url):
+        alert_route = DISPATCH_ALERT.fullmatch(url.path)
+        if url.path == DISPATCH_TASKS or alert_route:
+            if url.query:
+                raise RequestError(400, "調度操作不接受查詢參數")
+            return self.post_dispatch(alert_route.group(1) if alert_route else None)
         if url.path != "/api/telemetry":
             self.close_connection = True
             return self.send_json(405, {"error": "仅支持 GET 请求"}, Allow="GET")
@@ -158,24 +167,58 @@ class FleetHandler(BaseHTTPRequestHandler):
             raise RequestError(404, "实时接入未开启")
         if not ingest.authorized(self.headers.get("Authorization", "")):
             raise RequestError(401, "实时接入凭据无效")
-        if self.headers.get_content_type() != "application/json":
-            raise RequestError(415, "请使用 application/json")
-
-        raw = self.read_body()
-        try:
-            payload = json.loads(raw.decode("utf-8-sig"))
-        except (ValueError, RecursionError):
-            raise RequestError(400, "请求内容须为有效 UTF-8 JSON") from None
+        payload = self.read_json()
         status, result = ingest.receive(payload)
         return self.send_json(status, result)
 
-    def read_body(self):
+    def authorized_dispatch(self):
+        authorization = self.headers.get("Authorization", "")
+        if self.server.dispatch_auth is not None:
+            return hmac.compare_digest(authorization.encode("latin-1"), self.server.dispatch_auth)
+
+        host = self.headers.get("Host", "")
+        if not re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1)(?::[0-9]{1,5})?", host, re.I):
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin.casefold() == f"http://{host.casefold()}"
+
+    def send_dispatch(self):
+        enabled = self.server.dispatch is not None
+        requires_token = enabled and self.server.dispatch_auth is not None
+        authorized = enabled and self.authorized_dispatch()
+        flags = {"enabled": enabled, "canWrite": authorized, "requiresToken": requires_token, "locked": enabled and not authorized}
+        if not authorized:
+            return self.send_json(200, {**flags, "tasks": [], "alerts": [], "metrics": {}})
+        return self.send_json(200, {**self.server.dispatch_operation(), **flags})
+
+    def post_dispatch(self, alert_id):
+        if self.server.dispatch is None:
+            raise RequestError(404, "調度功能尚未啟用")
+        if not self.authorized_dispatch():
+            raise RequestError(401, "調度憑證無效或請求來源不受信任")
+        payload = self.read_json(MAX_DISPATCH_JSON_BYTES)
+        if alert_id is not None:
+            alert = self.server.dispatch_operation(payload, alert_id=alert_id)
+            return self.send_json(200, {"alert": alert})
+        task = self.server.dispatch_operation(payload)
+        return self.send_json(201, {"task": task})
+
+    def read_json(self, maximum=MAX_REQUEST_BYTES):
+        if self.headers.get_content_type() != "application/json":
+            raise RequestError(415, "请使用 application/json")
+        raw = self.read_body(maximum)
+        try:
+            return json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            raise RequestError(400, "请求内容须为有效 UTF-8 JSON") from None
+
+    def read_body(self, maximum=MAX_REQUEST_BYTES):
         transfer_encoding = self.headers.get("Transfer-Encoding", "").lower().strip()
         content_length = self.headers.get("Content-Length")
         if transfer_encoding:
             if transfer_encoding != "chunked" or content_length is not None:
                 raise RequestError(400, "不支持此请求编码")
-            return self.read_chunked_body()
+            return self.read_chunked_body(maximum)
 
         try:
             length = int(content_length or "")
@@ -183,14 +226,14 @@ class FleetHandler(BaseHTTPRequestHandler):
             raise RequestError(411, "请提供有效的 Content-Length") from None
         if length < 0:
             raise RequestError(411, "请提供有效的 Content-Length")
-        if length > MAX_REQUEST_BYTES:
-            raise RequestError(413, "请求体不能超过 256 KiB")
+        if length > maximum:
+            raise RequestError(413, f"请求体不能超过 {maximum // 1024} KiB")
         data = self.rfile.read(length)
         if len(data) != length:
             raise RequestError(400, "请求体不完整")
         return data
 
-    def read_chunked_body(self):
+    def read_chunked_body(self, maximum):
         body = bytearray()
         while True:
             size_line = self.rfile.readline(1025)
@@ -206,24 +249,126 @@ class FleetHandler(BaseHTTPRequestHandler):
                     if not trailer.endswith(b"\r\n"):
                         break
                 raise RequestError(400, "无效的分块请求尾部")
-            if len(body) + size > MAX_REQUEST_BYTES:
-                raise RequestError(413, "请求体不能超过 256 KiB")
+            if len(body) + size > maximum:
+                raise RequestError(413, f"请求体不能超过 {maximum // 1024} KiB")
             chunk = self.rfile.read(size + 2)
             if len(chunk) != size + 2 or not chunk.endswith(b"\r\n"):
                 raise RequestError(400, "请求体不完整")
             body.extend(chunk[:-2])
 
 
+_READ_DISPATCH = object()
+
+
 class FleetServer(ThreadingHTTPServer):
     def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000,
-                 ingest_token=None, rule_config=None):
+                 ingest_token=None, rule_config=None, dispatch_path=None, dispatch_token=None):
+        if dispatch_token is not None and not valid_token(dispatch_token):
+            raise ValueError("FLEET_DISPATCH_TOKEN must contain at least 24 visible ASCII characters")
         self.mode = mode
         self.refresh_ms = refresh_ms
         self.stale_ms = stale_ms
-        self.intelligence = DashboardIntelligence(intelligence_options(rule_config, offline_seconds=stale_ms / 1000))
+        options = intelligence_options(rule_config, offline_seconds=stale_ms / 1000)
+        if mode == "demo" and rule_config is None and dispatch_path is not None:
+            options["zones"] = _DEMO_ZONES
+        self.intelligence = DashboardIntelligence(options, collect_dispatch=dispatch_path is not None)
         self.ingest = LiveIngest(log_dir, ingest_token) if mode == "live" else None
         self.source = DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms)
+        self.dispatch = None
+        self.dispatch_auth = f"Bearer {dispatch_token}".encode("ascii") if dispatch_token is not None else None
+        self._dispatch_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
         super().__init__(("127.0.0.1", port), FleetHandler)
+        try:
+            if dispatch_path is not None:
+                self.dispatch = DispatchStore(dispatch_path)
+        except (OSError, sqlite3.Error):
+            self.server_close()
+            raise
+
+    def fleet_response(self):
+        with self._telemetry_lock:
+            snapshot = self.source.snapshot()
+            now = time.time()
+            quality = {key: value for key, value in snapshot.items() if key not in {"tracks", "orderedEvents"}}
+            metadata = self.ingest.metadata() if self.ingest else {}
+            return {
+                "mode": self.mode,
+                "serverTime": timestamp_now(),
+                "refreshMs": self.refresh_ms,
+                "staleMs": self.stale_ms,
+                **quality,
+                **metadata,
+                "vehicles": self.intelligence.fleet(snapshot, now, self.stale_ms),
+            }
+
+    def intelligence_response(self):
+        with self._telemetry_lock:
+            return self.intelligence.snapshot(self.source.snapshot(), time.time())
+
+    def track_response(self, vehicle_id, trusted):
+        with self._telemetry_lock:
+            snapshot = self.source.snapshot()
+            points = snapshot["tracks"].get(vehicle_id)
+            if points and trusted:
+                return self.intelligence.track(snapshot, vehicle_id, time.time())
+            return points
+
+    def _sync_dispatch(self):
+        with self._telemetry_lock:
+            now = time.time()
+            geofences, vehicles, events = self.intelligence.dispatch_view(self.source.snapshot(), now, self.stale_ms)
+        self.dispatch.sync(now, geofences, events)
+        self.intelligence.ack_dispatch_events(events)
+        zones = [{"id": zone["id"], "name": zone["name"]} for zone in geofences["zones"]]
+        return now, vehicles, zones
+
+    def dispatch_operation(self, payload=_READ_DISPATCH, *, alert_id=None):
+        with self._dispatch_lock:
+            now, vehicles, zones = self._sync_dispatch()
+            if payload is _READ_DISPATCH:
+                return {
+                    **self.dispatch.snapshot(now),
+                    "generatedAt": iso_timestamp(now),
+                    "choices": {"vehicles": vehicles, "zones": zones},
+                }
+            if alert_id is not None:
+                return self.dispatch.update_alert(alert_id, payload, now)
+            return self.dispatch.create_task(
+                payload, now, vehicle_ids={row["id"] for row in vehicles}, zone_ids={row["id"] for row in zones},
+            )
+
+    def _monitor_dispatch(self, stop):
+        interval = max(0.25, self.refresh_ms / 1000)
+        reporting_error = False
+        while not stop.wait(interval):
+            try:
+                with self._dispatch_lock:
+                    self._sync_dispatch()
+                reporting_error = False
+            except (OSError, ValueError, sqlite3.Error) as error:
+                if not reporting_error:
+                    print(f"FleetGuard dispatch sync failed: {type(error).__name__}", flush=True)
+                    reporting_error = True
+
+    def serve_forever(self, poll_interval=0.5):
+        if self.dispatch is None:
+            return super().serve_forever(poll_interval)
+        stop = threading.Event()
+        monitor = threading.Thread(target=self._monitor_dispatch, args=(stop,), daemon=True)
+        monitor.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            stop.set()
+            monitor.join()
+
+    def server_close(self):
+        super().server_close()
+        if self.dispatch is not None:
+            with self._dispatch_lock:
+                self.dispatch.close()
+                self.dispatch = None
 
 
 def integer_setting(name, default, minimum, maximum):
@@ -248,6 +393,10 @@ def main():
         raise ValueError("FLEET_MODE must be live, demo or logs")
 
     log_dir = log_dir or "logs"
+    enabled = integer_setting("FLEET_DISPATCH_ENABLED", 1, 0, 1)
+    dispatch_db = Path(log_dir) / ("dispatch-demo.sqlite3" if mode == "demo" else "dispatch.sqlite3")
+    dispatch_path = os.environ.get("FLEET_DISPATCH_DB") or dispatch_db
+    dispatch_token = os.environ.get("FLEET_DISPATCH_TOKEN") or None
     with FleetServer(
         integer_setting("PORT", 3000, 0, 65535),
         mode=mode,
@@ -256,6 +405,8 @@ def main():
         stale_ms=integer_setting("FLEET_STALE_MS", 30000, 1000, 86400000),
         ingest_token=token,
         rule_config=os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON"),
+        dispatch_path=dispatch_path if enabled else None,
+        dispatch_token=dispatch_token if enabled else None,
     ) as app:
         print(f"FleetGuard ({mode}): http://127.0.0.1:{app.server_port}", flush=True)
         if mode != "demo":
@@ -271,5 +422,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, sqlite3.Error) as error:
         raise SystemExit(str(error)) from None

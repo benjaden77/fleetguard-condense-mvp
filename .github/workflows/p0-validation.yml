@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - v2.0
+      - v2.1
   workflow_dispatch:
 
 permissions:
@@ -20,6 +21,6 @@ jobs:
       - run: python -m pip install -r condense/requirements.txt
       - run: python -m unittest discover -s tests -v
       - run: python -m scripts.validate_p0 --vehicles 1000 --samples 20
-      - run: node --check public/app.js && node --check public/intelligence.js
+      - run: node --check public/app.js && node --check public/intelligence.js && node --check public/dispatch.js
       - run: docker build -f condense/Dockerfile -t fleetguard-transform:validation .
       - run: docker build -f cloud/Dockerfile -t fleetguard-dashboard:validation .

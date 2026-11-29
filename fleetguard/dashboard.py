@@ -3,7 +3,7 @@
 from threading import Lock
 
 from .intelligence import FleetIntelligence
-from .telemetry import _vehicle_status, iso_timestamp, latest_vehicles
+from .telemetry import _vehicle_status, iso_timestamp, latest_vehicles, parse_timestamp
 
 
 def public_point(point):
@@ -11,7 +11,7 @@ def public_point(point):
 
 
 class DashboardIntelligence:
-    def __init__(self, options):
+    def __init__(self, options, *, collect_dispatch=False):
         self._options = options
         self._lock = Lock()
         self._snapshot = None
@@ -19,6 +19,7 @@ class DashboardIntelligence:
         self._engine = FleetIntelligence(**options)
         self._trusted_tracks = {}
         self._accepted_tracks = {}
+        self._dispatch_events = [] if collect_dispatch else None
 
     def _update(self, snapshot, now):
         if self._snapshot is not snapshot:
@@ -32,7 +33,11 @@ class DashboardIntelligence:
                 self._accepted_tracks = {}
             for event in ordered[len(self._events):]:
                 point = public_point(event)
-                quality, _ = self._engine.observe(point)
+                quality, events = self._engine.observe(point)
+                if self._dispatch_events is not None:
+                    self._dispatch_events.extend(
+                        event for event in events if event["type"] in {"geofence_enter", "geofence_exit"}
+                    )
                 if quality["accepted"]:
                     entry = {**point, "status": _vehicle_status(point)}
                     self._accepted_tracks[point["vehicleId"]] = [entry]
@@ -70,3 +75,25 @@ class DashboardIntelligence:
         with self._lock:
             self._update(snapshot, now)
             return {"generatedAt": iso_timestamp(now), **self._engine.snapshot(now)}
+
+    def dispatch_view(self, snapshot, now, stale_ms):
+        """Supply trusted crossings independently of the bounded dashboard event history."""
+        with self._lock:
+            self._update(snapshot, now)
+            geofences = self._engine.geofence.snapshot(now)
+            for entry in geofences["occupancy"]:
+                observed = parse_timestamp(entry["enteredAt"]) + entry["dwellSeconds"]
+                entry["stale"] = entry["stale"] or observed > now or now - observed >= stale_ms / 1000
+            vehicles = [
+                {"id": vehicle_id, "name": track[-1].get("vehicleName") or vehicle_id}
+                for vehicle_id, track in sorted(self._accepted_tracks.items())
+            ]
+            ready = tuple(event for event in self._dispatch_events if parse_timestamp(event["timestamp"]) <= now)
+            return geofences, vehicles, ready
+
+    def ack_dispatch_events(self, events):
+        if not events:
+            return
+        synced = {event["id"] for event in events}
+        with self._lock:
+            self._dispatch_events = [event for event in self._dispatch_events if event["id"] not in synced]

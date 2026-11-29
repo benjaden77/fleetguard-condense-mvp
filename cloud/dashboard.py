@@ -17,6 +17,8 @@ from urllib.parse import urlsplit, unquote
 
 from confluent_kafka import Consumer, KafkaException
 
+from fleetguard.dispatch_proxy import DISPATCH_READ_PATH, forward_dispatch, is_dispatch_write
+
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = (ROOT / "public").resolve()
@@ -58,10 +60,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def serve_dispatch(self, target):
+        status, body = forward_dispatch(self, BACKEND, target, timeout=10)
+        return self.respond(status, body, "application/json; charset=utf-8")
+
     def serve_request(self):
 
         target = urlsplit(self.path)
         path = unquote(target.path)
+
+        if self.command == "GET" and target.path == DISPATCH_READ_PATH:
+            return self.serve_dispatch(target)
 
         if path == "/healthz":
             return self.respond(
@@ -152,6 +161,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.serve_request()
 
     def do_POST(self):
+        target = urlsplit(self.path)
+        if is_dispatch_write(target.path):
+            return self.serve_dispatch(target)
         self.send_error(405)
 
 
@@ -162,6 +174,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 def start_backend(token):
 
     env = os.environ.copy()
+    dispatch_token = env.get("FLEET_DISPATCH_TOKEN", "").strip()
+    env["FLEET_DISPATCH_ENABLED"] = env.get("FLEET_DISPATCH_ENABLED", "1") if dispatch_token else "0"
 
     env.update({
         "FLEET_MODE": "live",

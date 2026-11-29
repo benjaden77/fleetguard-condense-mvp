@@ -1,5 +1,6 @@
 import { createRealMap } from './real-map.js';
 import { createOperationsView } from './intelligence.js';
+import { createDispatchView } from './dispatch.js';
 
 const find = id => document.getElementById(id);
 const statusLabels = {
@@ -86,6 +87,7 @@ const map = createRealMap({
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false });
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
 const operations = createOperationsView(iso => displayTime(iso, true));
+const dispatch = createDispatchView({ locateVehicle: locateDispatchVehicle });
 ui.historyDescription.textContent = `时间范围可留空。时间按当前设备时区（${Intl.DateTimeFormat().resolvedOptions().timeZone}）显示。`;
 
 function displayTime(iso, showDate = false) {
@@ -367,6 +369,7 @@ async function refreshFleet() {
   clearTimeout(state.pollTimer);
   state.fetching = true;
   ui.refresh.disabled = true;
+  void dispatch.refresh();
   const previousFleet = state.fleet;
   const refreshIntelligence = requestJson('./api/intelligence', AbortSignal.timeout(8_000)).then(
     snapshot => {
@@ -394,6 +397,7 @@ async function refreshFleet() {
     renderFleetView(!previousFleet?.vehicles.length);
     await refreshIntelligence;
     operations.update(state.intelligence, state.fleet?.vehicles ?? [], state.intelligenceFailed);
+    dispatch.updateChoices(state.fleet?.vehicles ?? [], state.intelligence?.geofences?.zones ?? []);
     state.fetching = false;
     ui.refresh.disabled = false;
     const refreshMs = state.fleet?.refreshMs;
@@ -427,6 +431,18 @@ function selectVehicle(id) {
   ui.historyVehicle.value = id;
   renderFleetView(hadTrack);
   map.reveal(selectedVehicle());
+}
+
+function locateDispatchVehicle(id) {
+  state.filter = 'all';
+  ui.search.value = '';
+  selectVehicle(id);
+  if (location.hash !== '#overview') {
+    history.pushState(null, '', '#overview');
+    highlightNavigation();
+  }
+  ui.mapPanel.scrollIntoView({ block: 'start' });
+  find('fit-map').focus({ preventScroll: true });
 }
 
 function showPosition(position) {
@@ -524,7 +540,7 @@ async function loadTrack(event) {
 }
 
 function highlightNavigation() {
-  const active = ['#history', '#operations'].includes(location.hash) ? location.hash : '#overview';
+  const active = ['#history', '#operations', '#dispatch'].includes(location.hash) ? location.hash : '#overview';
   for (const link of document.querySelectorAll('.nav-link')) {
     const current = link.getAttribute('href') === active;
     link.classList.toggle('active', current);

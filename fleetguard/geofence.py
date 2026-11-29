@@ -5,7 +5,7 @@ from math import cos, hypot, isfinite, radians
 
 from .anomaly import domain_event
 from .quality import distance_m
-from .telemetry import parse_timestamp
+from .telemetry import iso_timestamp, parse_timestamp
 
 _EARTH_RADIUS_M = 6_371_008.8
 _COORDINATE_EPSILON = 1e-10
@@ -170,6 +170,8 @@ class GeofenceEngine:
                 del self._inside[key]
                 details["dwellSeconds"] = round(instant - parse_timestamp(occupancy["enteredAt"]), 3)
                 details["estimatedEntry"] = occupancy["estimatedEntry"]
+                details["enteredAt"] = occupancy["enteredAt"]
+                details["lastInsideAt"] = iso_timestamp(previous)
                 events.append(domain_event(vehicle_id, "geofence_exit", instant, "info", "occurred", details, subject=zone["id"]))
 
             if zone["category"] == "restricted":

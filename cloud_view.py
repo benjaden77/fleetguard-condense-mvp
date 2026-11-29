@@ -11,6 +11,13 @@ from http.server import (
 )
 from urllib.parse import urlsplit
 
+from fleetguard.dispatch_proxy import (
+    DISPATCH_READ_PATH,
+    forward_dispatch,
+    is_dispatch_write,
+    is_https_dispatch_base,
+)
+
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
@@ -55,6 +62,9 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
             data, ensure_ascii=False
         ).encode("utf-8")
 
+        self.send_raw_json(status, body)
+
+    def send_raw_json(self, status, body):
         self.send_response(status)
         self.send_header(
             "Content-Type",
@@ -66,10 +76,19 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def serve_dispatch(self, target):
+        if not is_https_dispatch_base(CLOUD_URL):
+            return self.send_json(503, {"error": "派单服务需要已配置的 HTTPS 云端地址"})
+        status, body = forward_dispatch(self, CLOUD_URL, target, timeout=8)
+        return self.send_raw_json(status, body)
+
     def do_GET(self):
 
         target = urlsplit(self.path)
         path = target.path
+
+        if path == DISPATCH_READ_PATH:
+            return self.serve_dispatch(target)
 
         # Local service health check.
         if path == "/healthz":
@@ -152,6 +171,9 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        target = urlsplit(self.path)
+        if is_dispatch_write(target.path):
+            return self.serve_dispatch(target)
         self.send_json(405, {
             "error": "Read-only visualization service",
         })

@@ -29,6 +29,7 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
     <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 5v5h5"/><path d="M4 10a8 8 0 1 1 1 7"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-dispatch" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-12 5 2 2 4-4"/></symbol>
   </svg>
 
   <aside class="sidebar">
@@ -39,6 +40,9 @@
     <nav class="sidebar-nav" aria-label="页面导航">
       <a class="nav-link active" href="#overview" aria-current="page">
         <svg class="icon"><use href="#i-grid"></use></svg><span>车队总览</span>
+      </a>
+      <a class="nav-link" href="#dispatch" lang="zh-Hant">
+        <svg class="icon"><use href="#i-dispatch"></use></svg><span>調度任務</span>
       </a>
       <a class="nav-link" href="#operations">
         <svg class="icon"><use href="#i-layers"></use></svg><span>运营监控</span>
@@ -149,6 +153,80 @@
         </div>
       </section>
     </div>
+
+    <section class="panel dispatch-panel" id="dispatch" aria-labelledby="dispatch-title" lang="zh-Hant">
+      <header class="panel-header">
+        <div>
+          <h2 id="dispatch-title">調度任務與告警</h2>
+          <p id="dispatch-status" role="status">正在讀取調度資料</p>
+          <p id="dispatch-freshness" class="dispatch-freshness" hidden></p>
+        </div>
+        <span class="fleet-header-icon" aria-hidden="true"><svg class="icon"><use href="#i-dispatch"></use></svg></span>
+      </header>
+      <div class="dispatch-content" id="dispatch-content" hidden>
+        <dl id="dispatch-metrics" class="dispatch-metrics" aria-label="調度影響統計"></dl>
+        <form class="dispatch-auth" id="dispatch-auth" hidden>
+          <label>調度存取權杖<input type="password" id="dispatch-token" autocomplete="off" spellcheck="false" required></label>
+          <button type="submit" class="button primary">驗證權限</button>
+          <p class="dispatch-help">權杖只會保留在目前頁面。</p>
+        </form>
+        <button type="button" class="button neutral dispatch-lock" id="dispatch-clear-token" hidden>清除權杖</button>
+        <div class="dispatch-columns" id="dispatch-columns">
+          <div class="dispatch-column">
+            <section class="dispatch-card" aria-labelledby="dispatch-create-title">
+              <h3 id="dispatch-create-title">建立任務</h3>
+              <form id="dispatch-create">
+                <div class="dispatch-fields">
+                  <label class="dispatch-wide">任務名稱<input name="title" maxlength="120" required></label>
+                  <label>車輛<select name="vehicleId" required></select></label>
+                  <label>目的地圍欄<select name="zoneId" required></select></label>
+                  <label class="dispatch-wide">前一站圍欄<select name="originZoneId"></select></label>
+                  <label>最早到達<input name="windowStart" type="datetime-local" required></label>
+                  <label>最晚到達<input name="windowEnd" type="datetime-local" required></label>
+                  <label class="dispatch-wide">最長停留時間（分鐘）<input name="maxDwellMinutes" type="number" min="1" max="1440" step="1" required></label>
+                </div>
+                <p class="dispatch-help" id="dispatch-availability"></p>
+                <p id="dispatch-create-feedback" class="dispatch-feedback" role="status" hidden></p>
+                <button type="submit" class="button primary" id="dispatch-create-submit">建立任務</button>
+              </form>
+            </section>
+            <section class="dispatch-card" aria-labelledby="dispatch-tasks-title">
+              <h3 id="dispatch-tasks-title">任務進度</h3>
+              <ul class="dispatch-list" id="dispatch-tasks"></ul>
+              <p class="dispatch-empty" id="dispatch-tasks-empty" hidden>目前沒有調度任務。</p>
+            </section>
+          </div>
+          <section class="dispatch-card" aria-labelledby="dispatch-alerts-title">
+            <div class="dispatch-card-heading">
+              <h3 id="dispatch-alerts-title">告警處理</h3>
+              <label class="dispatch-alert-filter">狀態
+                <select id="dispatch-alert-filter">
+                  <option value="active">未結案</option>
+                  <option value="closed">已結案</option>
+                  <option value="all">全部</option>
+                </select>
+              </label>
+            </div>
+            <form id="dispatch-action" class="dispatch-action" hidden>
+              <h4 id="dispatch-action-title"></h4>
+              <div class="dispatch-fields">
+                <label>處理動作<select name="action" required></select></label>
+                <label>操作人<input name="actor" maxlength="80" autocomplete="off" required></label>
+                <label id="dispatch-assignee-label" hidden>負責人<input name="assignee" maxlength="80" autocomplete="off"></label>
+                <label class="dispatch-wide"><span id="dispatch-note-label">處理備註</span><textarea name="note" maxlength="500" rows="2"></textarea></label>
+              </div>
+              <div class="dispatch-actions">
+                <button type="submit" class="button primary">儲存處理結果</button>
+                <button type="button" class="button neutral" id="dispatch-cancel-action">取消</button>
+              </div>
+            </form>
+            <p id="dispatch-action-feedback" class="dispatch-feedback" role="status" hidden></p>
+            <ul class="dispatch-list" id="dispatch-alerts"></ul>
+            <p class="dispatch-empty" id="dispatch-alerts-empty" hidden></p>
+          </section>
+        </div>
+      </div>
+    </section>
 
     <section class="panel operations-panel" id="operations" aria-labelledby="operations-title">
       <header class="panel-header">
