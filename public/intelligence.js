@@ -186,48 +186,6 @@ function renderZones(node, geofences, events, matchesVehicle, formatTime) {
   );
 }
 
-function speedTrend(trip) {
-  const samples = [];
-  for (const point of trip?.points ?? []) {
-    const time = Date.parse(point.timestamp);
-    if (Number.isFinite(time) && Number.isFinite(point.speedKmh)) samples.push([time, point.speedKmh]);
-  }
-  if (samples.length < 2 || samples[0][0] === samples.at(-1)[0]) return null;
-  const speeds = samples.map(([, speed]) => speed);
-  const max = Math.max(...speeds);
-  const min = Math.min(...speeds);
-  const figure = element('figure', '', 'operations-speed');
-  const chart = element('canvas', '');
-  chart.width = 480;
-  chart.height = 104;
-  chart.setAttribute('aria-hidden', 'true');
-  const context = chart.getContext('2d');
-  if (context) {
-    const padding = 10;
-    const baseline = chart.height - padding;
-    const elapsed = samples.at(-1)[0] - samples[0][0];
-    context.beginPath();
-    context.moveTo(padding, baseline);
-    context.lineTo(chart.width - padding, baseline);
-    context.strokeStyle = '#d6dfd8';
-    context.stroke();
-    context.beginPath();
-    for (let index = 0; index < samples.length; index++) {
-      const [time, speed] = samples[index];
-      const x = padding + (chart.width - padding * 2) * (time - samples[0][0]) / elapsed;
-      const y = baseline - (chart.height - padding * 2) * speed / Math.max(1, max);
-      if (index === 0) context.moveTo(x, y);
-      else context.lineTo(x, y);
-    }
-    context.strokeStyle = '#237b52';
-    context.lineWidth = 3;
-    context.stroke();
-  }
-  const caption = element('figcaption', `${trip.vehicleId} · Latest trip speed · ${displayNumber(min)}–${displayNumber(max, ' km/h')}`);
-  figure.append(caption, chart);
-  return figure;
-}
-
 function renderTrips(node, trips, metrics, matchesVehicle, formatTime) {
   const active = (trips?.active ?? []).filter(matchesVehicle);
   const completed = (trips?.completed ?? []).filter(matchesVehicle).sort((a, b) => Date.parse(b.endedAt) - Date.parse(a.endedAt));
@@ -237,7 +195,7 @@ function renderTrips(node, trips, metrics, matchesVehicle, formatTime) {
       const stop = trip.currentStop ?? trip.stops?.at(-1);
       const times = trip.endedAt ? `${formatTime(trip.startedAt)} to ${formatTime(trip.endedAt)}` : formatTime(trip.startedAt);
       const stopTime = stop ? ` · ${trip.currentStop ? 'Current stop' : 'Latest stop'} ${formatTime(stop.startedAt)}` : '';
-      const stopDuration = Number.isFinite(stop?.durationSeconds) ? `（${duration(stop.durationSeconds)}）` : '';
+      const stopDuration = Number.isFinite(stop?.durationSeconds) ? ` (${duration(stop.durationSeconds)})` : '';
       const endReason = endReasons[trip.endReason];
       return [
         `${trip.vehicleId} · ${trip.endedAt ? 'Trip complete' : 'Trip active'} · ${displayNumber(trip.distanceKm, ' km')}`,
@@ -245,9 +203,6 @@ function renderTrips(node, trips, metrics, matchesVehicle, formatTime) {
       ];
     }, 'No trips recorded for this time range.')
   );
-  const latest = [...active, ...completed].sort((a, b) => Date.parse(b.lastSampleAt) - Date.parse(a.lastSampleAt))[0];
-  const chart = speedTrend(latest);
-  if (chart) node.append(chart);
 }
 
 function renderEfficiency(node, metrics) {

@@ -17,7 +17,7 @@ def _legacy_snapshot(mode="remote"):
         "revision": 3,
         "recommendationReason": "\u71c3\u6cb9\u66f4\u65b0\u3001\u4e0a\u6e38 ETA \u66f4\u65b0",
         "eventHistory": [
-            {"type": "shipment_created", "reason": "\u65b0\u589e\u8ba2\u5355，\u91cd\u65b0\u5206\u914d\u8f66\u8f86\u548c\u6708\u53f0"},
+            {"type": "shipment_created", "reason": "\u65b0\u589e\u8ba2\u5355\uff0c\u91cd\u65b0\u5206\u914d\u8f66\u8f86\u548c\u6708\u53f0"},
             {"type": "operator_note", "reason": "\u53f8\u673a\u5df2\u786e\u8ba4"},
         ],
         "scenario": {"sites": [

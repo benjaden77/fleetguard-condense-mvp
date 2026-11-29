@@ -350,7 +350,7 @@ export function createDispatchView({ locateVehicle }) {
     ui.availability.textContent = !canWrite ? 'This connection has read-only access.'
       : failed ? 'Task creation resumes after a successful sync.'
       : !vehicles.length || !zones.length ? 'Choose a vehicle and configure a destination geofence first.'
-      : `Arrival times use your device time zone (${timeZone})。`;
+      : `Arrival times use your device time zone (${timeZone}).`;
 
     if (selectedAlert) {
       const latest = snapshot.alerts.find(alert => alert.id === selectedAlert.id);

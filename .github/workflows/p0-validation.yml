@@ -26,10 +26,19 @@ jobs:
       - name: Check dashboard modules
         run: for asset in public/*.js; do node --check "$asset" || exit 1; done
       - name: Check English application source
+        shell: python
         run: |
-          if git grep -nP '\p{Han}' -- '*.py' 'public/*.js' 'public/*.html' 'public/*.css' 'fleetguard/*.json' ':!public/vendor'; then
-            exit 1
-          fi
+          from pathlib import Path
+          import re, subprocess
+
+          source_paths = subprocess.check_output([
+              "git", "ls-files", "-z", "--", "*.py", "public/*.js", "public/*.html",
+              "public/*.css", "fleetguard/*.json", ":!public/vendor",
+          ], text=True).rstrip("\0").split("\0")
+          cjk = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3001\u3002\uff01\uff08\uff09\uff0c\uff1f]")
+          unexpected = [name for name in source_paths if cjk.search(Path(name).read_text(encoding="utf-8"))]
+          if unexpected:
+              raise SystemExit("Untranslated application source: " + ", ".join(unexpected))
       - run: python -m scripts.benchmark --json
       - run: python -m scripts.verify_optimization_stream
       - run: docker build -f condense/Dockerfile -t fleetguard-transform:validation .
