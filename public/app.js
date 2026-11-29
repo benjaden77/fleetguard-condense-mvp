@@ -1,6 +1,7 @@
 import { createRealMap } from './real-map.js';
 import { createOperationsView } from './intelligence.js';
 import { createDispatchView } from './dispatch.js';
+import { createOptimizationView } from './optimization.js';
 
 const find = id => document.getElementById(id);
 const statusLabels = {
@@ -88,6 +89,7 @@ const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', ho
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
 const operations = createOperationsView(iso => displayTime(iso, true));
 const dispatch = createDispatchView({ locateVehicle: locateDispatchVehicle });
+const optimization = createOptimizationView();
 ui.historyDescription.textContent = `时间范围可留空。时间按当前设备时区（${Intl.DateTimeFormat().resolvedOptions().timeZone}）显示。`;
 
 function displayTime(iso, showDate = false) {
@@ -540,7 +542,16 @@ async function loadTrack(event) {
 }
 
 function highlightNavigation() {
-  const active = ['#history', '#operations', '#dispatch'].includes(location.hash) ? location.hash : '#overview';
+  const active = ['#history', '#operations', '#dispatch', '#overview'].includes(location.hash) ? location.hash : '#optimization';
+  const planning = active === '#optimization';
+  find('optimization').hidden = !planning;
+  find('overview').hidden = planning;
+  optimization.setVisible(planning);
+  if (!planning) {
+    requestAnimationFrame(() => {
+      if (active === location.hash) document.querySelector(active)?.scrollIntoView({ block: 'start' });
+    });
+  }
   for (const link of document.querySelectorAll('.nav-link')) {
     const current = link.getAttribute('href') === active;
     link.classList.toggle('active', current);

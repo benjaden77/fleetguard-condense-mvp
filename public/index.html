@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#182922">
-  <meta name="description" content="车队 GPS 定位、车辆状态监控与历史轨迹回放。">
-  <title>FleetGuard · 车队监控</title>
+  <meta name="description" content="聯運調度、路線比較、轉運資源安排與即時車隊追蹤。">
+  <title>FleetGuard · 聯運調度</title>
   <link rel="stylesheet" href="./vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="./styles.css">
   <script src="./vendor/leaflet/leaflet.js"></script>
@@ -33,12 +33,15 @@
   </svg>
 
   <aside class="sidebar">
-    <a class="brand" href="./" aria-label="FleetGuard 首页">
+    <a class="brand" href="./" aria-label="FleetGuard 首頁">
       <span class="brand-mark"><svg class="icon"><use href="#i-logo"></use></svg></span>
       <span><strong>FleetGuard</strong><small>车队运营工作台</small></span>
     </a>
     <nav class="sidebar-nav" aria-label="页面导航">
-      <a class="nav-link active" href="#overview" aria-current="page">
+      <a class="nav-link active" href="#optimization" aria-current="location" lang="zh-Hant">
+        <svg class="icon"><use href="#i-dispatch"></use></svg><span>聯運規劃</span>
+      </a>
+      <a class="nav-link" href="#overview">
         <svg class="icon"><use href="#i-grid"></use></svg><span>车队总览</span>
       </a>
       <a class="nav-link" href="#dispatch" lang="zh-Hant">
@@ -57,7 +60,111 @@
     </div>
   </aside>
 
-  <main class="workspace" id="overview">
+  <main class="workspace">
+    <div class="planning-dashboard" id="optimization" lang="zh-Hant">
+      <header class="planning-header">
+        <div>
+          <h1>聯運調度規劃</h1>
+          <p id="planning-status" role="status">正在讀取規劃資料</p>
+          <p id="planning-clock" hidden></p>
+        </div>
+        <div class="planning-header-actions">
+          <span id="planning-mode" class="mode-badge" hidden></span>
+          <button type="button" id="planning-refresh" class="button neutral"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>重新整理</button>
+          <button type="button" id="planning-clear-token" class="button neutral" hidden>清除權杖</button>
+          <button type="button" id="planning-order-start" class="button primary" hidden>新增訂單</button>
+        </div>
+      </header>
+      <form class="panel planning-auth" id="planning-auth" hidden>
+        <label>規劃存取權杖<input id="planning-token" type="password" required autocomplete="off" spellcheck="false"></label>
+        <button type="submit" class="button primary">驗證權限</button>
+        <p>權杖保留於目前頁面。</p>
+      </form>
+      <div id="planning-content" hidden>
+        <div class="planning-summary">
+          <div><p id="planning-recommendation-label">建議採用</p><h2 id="planning-recommendation"></h2><p id="planning-reason"></p></div>
+          <dl id="planning-metrics" class="planning-metrics" aria-label="建議方案指標"></dl>
+        </div>
+        <div class="planning-grid">
+          <section class="panel planning-map-card" aria-labelledby="planning-map-title">
+            <header class="panel-header">
+              <div><h2 id="planning-map-title">兩段式路線</h2><p id="planning-road-source"></p></div>
+              <div class="planning-map-controls">
+                <label class="operations-filter">圖層<select id="planning-map-mode"><option value="routes">候選路線</option><option value="fuel">道路油耗</option></select></label>
+                <button type="button" id="planning-map-fit" class="button neutral">顯示全程</button>
+              </div>
+            </header>
+            <div id="planning-map" class="planning-map" role="region" aria-label="訂單候選路線地圖"></div>
+            <div class="planning-map-footer">
+              <div id="planning-fuel-legend" class="planning-fuel-legend" hidden></div>
+              <div id="planning-map-legend" class="planning-map-legend"></div>
+              <p id="planning-map-status" role="status" hidden></p>
+            </div>
+          </section>
+          <section class="panel planning-timeline-card" aria-labelledby="planning-timeline-title">
+            <header class="panel-header">
+              <div><h2 id="planning-timeline-title">訂單與轉運時程</h2><p id="planning-shipment-path"></p></div>
+              <div class="planning-timeline-filters">
+                <label class="operations-filter">策略<select id="planning-strategy" aria-label="檢視策略"></select></label>
+                <label class="operations-filter">訂單<select id="planning-shipment" aria-label="檢視訂單"></select></label>
+              </div>
+            </header>
+            <div id="planning-order-summary" class="planning-order-summary"></div>
+            <ol id="planning-timeline" class="planning-timeline"></ol>
+            <p id="planning-timeline-empty" class="planning-card-note" hidden></p>
+          </section>
+        </div>
+        <section class="panel planning-comparison" aria-labelledby="planning-comparison-title">
+          <header class="panel-header"><div><h2 id="planning-comparison-title">策略比較</h2><p>同一批訂單、車輛與月台的規劃結果。</p></div></header>
+          <div id="planning-strategies" class="planning-table-wrap"></div>
+          <p id="planning-diagnostics" class="planning-card-note" hidden></p>
+        </section>
+        <div class="planning-grid planning-bottom">
+          <section class="panel planning-resources" aria-labelledby="planning-resources-title">
+            <header class="panel-header"><div><h2 id="planning-resources-title">車輛與轉運資源</h2><p id="planning-resource-count"></p></div></header>
+            <div id="planning-resources" class="planning-resource-list"></div>
+          </section>
+          <section class="panel planning-updates" aria-labelledby="planning-updates-title">
+            <header class="panel-header">
+              <div><h2 id="planning-updates-title">規劃變更</h2><p id="planning-last-event"></p></div>
+            </header>
+            <div class="planning-update-content">
+              <form id="planning-event" class="planning-event-form" hidden>
+                <label>更新類型<select name="type" required></select></label>
+                <div id="planning-event-fields" class="planning-fields"></div>
+                <button type="submit" id="planning-event-submit" class="button primary">送出更新</button>
+              </form>
+              <p id="planning-event-feedback" class="dispatch-feedback" role="status" hidden></p>
+              <div id="planning-changes"></div>
+              <ol id="planning-event-history" class="planning-event-history"></ol>
+              <p id="planning-event-empty" class="planning-card-note" hidden>尚無規劃變更。</p>
+            </div>
+          </section>
+        </div>
+        <dialog id="planning-order" class="planning-dialog" aria-labelledby="planning-order-title">
+          <div class="planning-dialog-heading">
+            <h2 id="planning-order-title">新增聯運訂單</h2>
+            <button class="button neutral" id="planning-order-cancel" type="button">關閉</button>
+          </div>
+          <form id="planning-order-form">
+            <div class="planning-fields">
+              <label>訂單編號<input name="id" maxlength="100" pattern="[A-Za-z0-9_.:\-]+" title="使用英文字母、數字或 . _ : -" required></label>
+              <label>貨物重量（kg）<input name="cargoKg" type="number" min="1" max="50000" step="any" required></label>
+              <label>起運地 A<select name="originId" required></select></label>
+              <label>原訂首程車輛<select name="inboundVehicleId" required></select></label>
+              <label>轉運站 B<select name="hubId" required></select></label>
+              <label>目的地 C<select name="destinationId" required></select></label>
+              <label>可起運時間<input name="releaseAt" type="datetime-local" required></label>
+              <label>最晚到達<input name="deadlineAt" type="datetime-local" required></label>
+            </div>
+            <p class="planning-card-note" id="planning-order-timezone"></p>
+            <p id="planning-order-feedback" class="dispatch-feedback" role="status" hidden></p>
+            <button id="planning-order-submit" type="submit" class="button primary">建立並重新規劃</button>
+          </form>
+        </dialog>
+      </div>
+    </div>
+    <div id="overview" class="legacy-dashboard" hidden>
     <header class="page-header">
       <div>
         <h1>车队总览</h1>
@@ -265,6 +372,7 @@
         <p id="track-notice" class="track-notice" role="status" hidden></p>
       </div>
     </section>
+    </div>
   </main>
 </body>
 </html>
