@@ -1,0 +1,483 @@
+{
+  "now": 0,
+  "sites": [
+    {
+      "id": "A",
+      "name": "出发仓 A",
+      "latitude": 11.8643,
+      "longitude": 75.3553
+    },
+    {
+      "id": "D",
+      "name": "出发仓 D",
+      "latitude": 11.9769,
+      "longitude": 75.3844
+    },
+    {
+      "id": "B",
+      "name": "中转站 B",
+      "latitude": 11.9439,
+      "longitude": 75.5529
+    },
+    {
+      "id": "C",
+      "name": "交付站 C",
+      "latitude": 11.7908,
+      "longitude": 75.7418
+    },
+    {
+      "id": "F",
+      "name": "交付站 F",
+      "latitude": 12.0718,
+      "longitude": 75.6976
+    },
+    {
+      "id": "E",
+      "name": "待命点 E",
+      "latitude": 11.9028,
+      "longitude": 75.4694
+    },
+    {
+      "id": "G",
+      "name": "待命点 G",
+      "latitude": 12.0031,
+      "longitude": 75.5224
+    },
+    {
+      "id": "H",
+      "name": "待命点 H",
+      "latitude": 11.995,
+      "longitude": 75.6651
+    }
+  ],
+  "vehicles": [
+    {
+      "id": "TRUCK_001",
+      "siteId": "A",
+      "available": true,
+      "availableAt": 0,
+      "tankLiters": 260,
+      "fuelPercent": 58,
+      "reserveLiters": 10,
+      "payloadKg": 14000,
+      "vehicleType": "heavy_vehicle"
+    },
+    {
+      "id": "TRUCK_002",
+      "siteId": "D",
+      "available": true,
+      "availableAt": 0,
+      "tankLiters": 270,
+      "fuelPercent": 46,
+      "reserveLiters": 10,
+      "payloadKg": 18000,
+      "vehicleType": "heavy_vehicle"
+    },
+    {
+      "id": "TRUCK_003",
+      "siteId": "E",
+      "available": true,
+      "availableAt": 0,
+      "tankLiters": 230,
+      "fuelPercent": 64,
+      "reserveLiters": 10,
+      "payloadKg": 13000,
+      "vehicleType": "heavy_vehicle"
+    },
+    {
+      "id": "TRUCK_004",
+      "siteId": "G",
+      "available": true,
+      "availableAt": 0,
+      "tankLiters": 250,
+      "fuelPercent": 63,
+      "reserveLiters": 10,
+      "payloadKg": 21000,
+      "vehicleType": "heavy_vehicle"
+    },
+    {
+      "id": "TRUCK_005",
+      "siteId": "H",
+      "available": true,
+      "availableAt": 0,
+      "tankLiters": 250,
+      "fuelPercent": 56,
+      "reserveLiters": 10,
+      "payloadKg": 20000,
+      "vehicleType": "heavy_vehicle"
+    }
+  ],
+  "hubs": [
+    {
+      "id": "B",
+      "docks": [
+        {
+          "id": "B-01",
+          "availableAt": 0
+        },
+        {
+          "id": "B-02",
+          "availableAt": 0
+        }
+      ],
+      "unloadMinutes": 15,
+      "loadMinutes": 10,
+      "loadAvailableAt": 89
+    }
+  ],
+  "shipments": [
+    {
+      "id": "ORDER_001",
+      "originId": "A",
+      "hubId": "B",
+      "destinationId": "C",
+      "inboundVehicleId": "TRUCK_001",
+      "outboundVehicleId": "TRUCK_005",
+      "cargoKg": 8000,
+      "releaseAt": 0,
+      "deadlineAt": 165,
+      "priority": 1,
+      "requiresTransfer": true
+    },
+    {
+      "id": "ORDER_002",
+      "originId": "D",
+      "hubId": "B",
+      "destinationId": "F",
+      "inboundVehicleId": "TRUCK_002",
+      "outboundVehicleId": "TRUCK_004",
+      "cargoKg": 16000,
+      "releaseAt": 10,
+      "deadlineAt": 164,
+      "priority": 2
+    }
+  ],
+  "routes": [
+    {
+      "id": "A-B-FAST",
+      "fromId": "A",
+      "toId": "B",
+      "durationMinutes": 60,
+      "distanceKm": 38,
+      "fuelLiters": 20,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.8643,
+          75.3553
+        ],
+        [
+          11.883,
+          75.411
+        ],
+        [
+          11.93,
+          75.471
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "A-B-ECO",
+      "fromId": "A",
+      "toId": "B",
+      "durationMinutes": 70,
+      "distanceKm": 37,
+      "fuelLiters": 15,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.8643,
+          75.3553
+        ],
+        [
+          11.842,
+          75.413
+        ],
+        [
+          11.884,
+          75.474
+        ],
+        [
+          11.909,
+          75.52
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "D-B-FAST",
+      "fromId": "D",
+      "toId": "B",
+      "durationMinutes": 48,
+      "distanceKm": 30,
+      "fuelLiters": 16,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9769,
+          75.3844
+        ],
+        [
+          11.978,
+          75.44
+        ],
+        [
+          11.973,
+          75.505
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "D-B-ECO",
+      "fromId": "D",
+      "toId": "B",
+      "durationMinutes": 56,
+      "distanceKm": 30,
+      "fuelLiters": 13,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9769,
+          75.3844
+        ],
+        [
+          11.95,
+          75.439
+        ],
+        [
+          11.937,
+          75.495
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "B-C-FAST",
+      "fromId": "B",
+      "toId": "C",
+      "durationMinutes": 60,
+      "distanceKm": 40,
+      "fuelLiters": 17,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9439,
+          75.5529
+        ],
+        [
+          11.901,
+          75.61
+        ],
+        [
+          11.842,
+          75.671
+        ],
+        [
+          11.7908,
+          75.7418
+        ]
+      ]
+    },
+    {
+      "id": "B-C-ECO",
+      "fromId": "B",
+      "toId": "C",
+      "durationMinutes": 68,
+      "distanceKm": 42,
+      "fuelLiters": 15,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9439,
+          75.5529
+        ],
+        [
+          11.927,
+          75.627
+        ],
+        [
+          11.859,
+          75.704
+        ],
+        [
+          11.7908,
+          75.7418
+        ]
+      ]
+    },
+    {
+      "id": "B-F-FAST",
+      "fromId": "B",
+      "toId": "F",
+      "durationMinutes": 44,
+      "distanceKm": 32,
+      "fuelLiters": 14,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9439,
+          75.5529
+        ],
+        [
+          11.991,
+          75.592
+        ],
+        [
+          12.027,
+          75.628
+        ],
+        [
+          12.0718,
+          75.6976
+        ]
+      ]
+    },
+    {
+      "id": "B-F-ECO",
+      "fromId": "B",
+      "toId": "F",
+      "durationMinutes": 53,
+      "distanceKm": 35,
+      "fuelLiters": 12,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 2,
+      "coordinates": [
+        [
+          11.9439,
+          75.5529
+        ],
+        [
+          11.967,
+          75.639
+        ],
+        [
+          12.016,
+          75.67
+        ],
+        [
+          12.0718,
+          75.6976
+        ]
+      ]
+    },
+    {
+      "id": "E-B",
+      "fromId": "E",
+      "toId": "B",
+      "durationMinutes": 24,
+      "distanceKm": 16,
+      "fuelLiters": 4,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 1,
+      "coordinates": [
+        [
+          11.9028,
+          75.4694
+        ],
+        [
+          11.927,
+          75.515
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "G-B",
+      "fromId": "G",
+      "toId": "B",
+      "durationMinutes": 29,
+      "distanceKm": 17,
+      "fuelLiters": 5,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 1,
+      "coordinates": [
+        [
+          12.0031,
+          75.5224
+        ],
+        [
+          11.978,
+          75.537
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    },
+    {
+      "id": "H-B",
+      "fromId": "H",
+      "toId": "B",
+      "durationMinutes": 37,
+      "distanceKm": 24,
+      "fuelLiters": 8,
+      "hgvAllowed": true,
+      "estimateSource": "simulation_model",
+      "uncertaintyMinutes": 1,
+      "coordinates": [
+        [
+          11.995,
+          75.6651
+        ],
+        [
+          11.98,
+          75.61
+        ],
+        [
+          11.9439,
+          75.5529
+        ]
+      ]
+    }
+  ],
+  "policy": {
+    "bufferMinutes": 3,
+    "idleFuelLph": 0.8,
+    "weights": {
+      "fuel": 1.65,
+      "vehicleHour": 10,
+      "cargoWaitHour": 6,
+      "transfer": 1,
+      "planChange": 2
+    },
+    "minReplanSeconds": 45,
+    "improvementThreshold": 0.5,
+    "etaChangeMinutes": 2,
+    "telemetryFreshSeconds": 60
+  }
+}

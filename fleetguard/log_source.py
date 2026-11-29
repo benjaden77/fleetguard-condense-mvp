@@ -43,6 +43,7 @@ def _simulator_record(block, header_vehicle):
     ignition = _SIM_IGNITION.search(body)
     record = {
         "asset_id": asset_id,
+        "asset_type": _string_field(body, "asset_type"),
         "device_id": _string_field(body, "device_id"),
         "make_model": _string_field(body, "make_model"),
         "timestamp": _string_field(body, "timestamp"),

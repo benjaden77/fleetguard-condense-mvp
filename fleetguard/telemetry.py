@@ -114,6 +114,11 @@ def normalize_event(record):
         "accuracyM": accuracy if _finite_number(accuracy) and accuracy >= 0 else None,
         "headingDeg": heading % 360 if _finite_number(heading) and 0 <= heading <= 360 else None,
     }
+    asset_type = _coalesce(record.get("assetType"), record.get("asset_type"))
+    if isinstance(asset_type, str) and len(asset_type) <= 80 and not _INVALID_ID.search(asset_type):
+        if asset_type := asset_type.strip():
+            event["assetType"] = asset_type
+
     device_id = _coalesce(record.get("deviceId"), record.get("device_id"))
     if isinstance(device_id, str) and len(device_id) <= 128 and not _INVALID_ID.search(device_id):
         if device_id := device_id.strip():
