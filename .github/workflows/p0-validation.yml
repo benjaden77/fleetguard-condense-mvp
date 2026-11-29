@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex/fleetguard-unified-simulation
+      - submission-v3.2
     tags:
       - v2.0
       - v2.1

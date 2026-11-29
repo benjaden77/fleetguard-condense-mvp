@@ -1,4 +1,6 @@
-# FleetGuard 参赛交付说明
+# FleetGuard v1.0 参赛交付记录
+
+当前 v3.2 的评审入口见 [README](../README.md) 和 [提交材料清单](submission/REVIEW-CHECKLIST.md)。以下保留 v1.0 的部署与验收记录。
 
 FleetGuard 帮车队管理员在同一页面确认车辆的位置、运行状态和上报时效，再按时间回看行程。Python 本地服务提供实时接收接口、GPS 视图和历史回放。Condense 的转换也使用 Python，与本地服务共用遥测校验和字段转换。
 
