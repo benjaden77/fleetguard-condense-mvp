@@ -335,13 +335,65 @@ class _RouteGeometry:
     def nearest(self, point):
         x, y = self.project(point["latitude"], point["longitude"])
         distance, along = float("inf"), 0
+        projected = None
         for x0, y0, dx, dy, length, offset in self.cells.get(self.cell(x, y), ()):
             portion = ((x - x0) * dx + (y - y0) * dy) / (length * length)
             portion = min(1, max(0, portion))
             lateral = hypot(x - x0 - portion * dx, y - y0 - portion * dy)
             if lateral < distance:
                 distance, along = lateral, offset + portion * length
-        return distance, along
+                projected = (x0 + portion * dx, y0 + portion * dy)
+        return distance, along, projected
+
+    def unproject(self, x, y):
+        latitude, longitude = self.origin
+        return latitude + y / _METERS_PER_DEGREE, (longitude + x / self.lon_scale + 180) % 360 - 180
+
+
+class RoadPositionMatcher:
+    """Optional display coordinates along nearby roads with provider geometry."""
+
+    _radius_m = 30
+
+    def __init__(self):
+        self._indexes = {}
+
+    def match(self, point, routes):
+        accuracy = point.get("accuracyM")
+        if not _positive(accuracy) or accuracy > 25:
+            return None
+        try:
+            latitude, longitude = _lat_lon(point.get("latitude"), point.get("longitude"))
+        except ValueError:
+            return None
+        if abs(latitude) > 85:
+            return None
+        verified = {
+            route["id"]: route["coordinates"] for route in routes
+            if route.get("estimateSource") == "openrouteservice_hgv"
+            and isinstance(route.get("coordinates"), (list, tuple)) and len(route["coordinates"]) >= 2
+        }
+        if self._indexes.keys() != verified.keys():
+            indexes = {}
+            for identifier, coords in verified.items():
+                try:
+                    indexes[identifier] = self._indexes.get(identifier) or _RouteGeometry(coords, self._radius_m)
+                except (TypeError, ValueError, IndexError):
+                    continue
+            self._indexes = indexes
+        matches = []
+        for geometry in self._indexes.values():
+            distance, _, projected = geometry.nearest(point)
+            if projected and distance <= min(self._radius_m, max(12, accuracy + 5)):
+                lat, lon = geometry.unproject(*projected)
+                matches.append({"latitude": lat, "longitude": lon, "source": "openrouteservice_hgv", "distanceM": distance})
+        if not matches:
+            return None
+        best = min(matches, key=lambda candidate: candidate["distanceM"])
+        if any(candidate["distanceM"] - best["distanceM"] <= 5 and distance_m(best, candidate) > 8 for candidate in matches):
+            return None
+        return {"latitude": round(best["latitude"], 7), "longitude": round(best["longitude"], 7),
+                "source": best["source"], "distanceM": round(best["distanceM"], 1)}
 
 
 class RoadCostModel:
@@ -412,8 +464,8 @@ class RoadCostModel:
         for sample in samples:
             if sample.vehicle_type != vehicle_type or not cutoff <= sample.at <= now_seconds:
                 continue
-            lateral_a, a = geometry.nearest(sample.from_gps)
-            lateral_b, b = geometry.nearest(sample.to_gps)
+            lateral_a, a, _ = geometry.nearest(sample.from_gps)
+            lateral_b, b, _ = geometry.nearest(sample.to_gps)
             if max(lateral_a, lateral_b) > radius or not 0.55 <= (b - a) / sample.distance_m <= 1.8:
                 continue
             count += 1
@@ -466,7 +518,30 @@ class RoadCostModel:
         source = "unavailable" if missing else next(iter(sources)) if len(sources) == 1 else "mixed"
         return (None if missing else total), source, round(100 * covered / geometry_length, 2)
 
-    def estimate(self, candidate, *, vehicle_type=None, departure_at, now_seconds=None):
+    def _observed_sections(self, geometry, exact, same_type):
+        section = self.config.section_length_m
+        sampled = []
+        for index, evidence in sorted(same_type.items())[:20]:
+            start = index * section
+            length = min(section, geometry.length_m - start)
+            if length <= 0:
+                continue
+            preferred = exact.get(index)
+            rate = preferred.get("fuel", length, self.config) if preferred else None
+            source = "telemetry_vehicle_type_time_bucket"
+            if rate is None:
+                rate = evidence.get("fuel", length, self.config)
+                source = "telemetry_vehicle_type" if rate is not None else "insufficient_samples"
+            sampled.append({
+                "fromKm": round(start / 1000, 3), "toKm": round((start + length) / 1000, 3),
+                "source": source, "fuelLitersPer100Km": round(rate * 100_000, 2) if rate is not None else None,
+                "fuelCoveragePct": round(100 * _covered([
+                    (begin, end) for begin, end, has_fuel in evidence.matches if has_fuel
+                ]) / length, 1),
+            })
+        return sampled
+
+    def estimate(self, candidate, *, vehicle_type=None, departure_at, now_seconds=None, include_sections=False):
         """Blend recent same-type, same-direction evidence with the original estimates."""
         departure = parse_timestamp(departure_at) if isinstance(departure_at, str) else departure_at
         now = time() if now_seconds is None else now_seconds
@@ -485,6 +560,8 @@ class RoadCostModel:
         if geometry is None or not geometry.length_m:
             return {**candidate, "travelEstimateSource": time_source, "fuelEstimateSource": fuel_source, "roadEvidence": evidence}
         exact, same_type, matched = self._match(geometry, vehicle_type, bucket, now)
+        if include_sections:
+            matched["sampledSections"] = self._observed_sections(geometry, exact, same_type)
         scale = candidate["distanceKm"] * 1000 / geometry.length_m
         minutes, time_source, travel_coverage = self._blend(
             "travel", baseline_time, time_source, geometry.length_m, exact, same_type, scale,

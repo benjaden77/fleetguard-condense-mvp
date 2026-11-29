@@ -88,22 +88,22 @@ def _text(value, label, limit, *, optional=False):
     if value is None and optional:
         return None
     if not isinstance(value, str):
-        raise DispatchError(400, f"{label} 必须是文字")
+        raise DispatchError(400, f"{label} must be text.")
     if _CONTROL.search(value) or len(value) > limit:
-        raise DispatchError(400, f"{label} 最多 {limit} 个字符且不得含控制字符")
+        raise DispatchError(400, f"{label} must contain at most {limit} characters and no control characters.")
     normalized = value.strip()
     if normalized:
         return normalized
     if optional:
         return None
-    raise DispatchError(400, f"{label} 不能为空")
+    raise DispatchError(400, f"{label} is required.")
 
 
 def _time(value, label):
     try:
         return parse_timestamp(value)
     except ValueError:
-        raise DispatchError(400, f"{label} 须为含时区的有效 ISO 8601 时间") from None
+        raise DispatchError(400, f"{label} must be a valid ISO 8601 timestamp with a time zone.") from None
 
 
 def _when(value):
@@ -255,7 +255,7 @@ class DispatchStore:
         if row is None:
             return None
         if row["fingerprint"] != fingerprint:
-            raise DispatchError(409, "相同 requestId 已用于不同内容")
+            raise DispatchError(409, "This requestId was already used with a different payload.")
         return row["result_id"]
 
     @staticmethod
@@ -265,22 +265,22 @@ class DispatchStore:
 
     def create_task(self, payload, now_seconds, *, vehicle_ids, zone_ids):
         if not isinstance(payload, dict):
-            raise DispatchError(400, "任务须为 JSON 对象")
-        title = _text(payload.get("title"), "任务名称", 120)
-        vehicle = _text(payload.get("vehicleId"), "车辆编号", 128)
-        zone = _text(payload.get("zoneId"), "目的地围栏", 128)
-        origin = _text(payload.get("originZoneId"), "上一站围栏", 128, optional=True)
-        start = _time(payload.get("windowStart"), "窗口起始时间")
-        end = _time(payload.get("windowEnd"), "窗口结束时间")
-        actor = _text(payload.get("actor", "dispatcher"), "操作人", 80)
+            raise DispatchError(400, "The task must be a JSON object.")
+        title = _text(payload.get("title"), "Task title", 120)
+        vehicle = _text(payload.get("vehicleId"), "Vehicle ID", 128)
+        zone = _text(payload.get("zoneId"), "Destination geofence", 128)
+        origin = _text(payload.get("originZoneId"), "Origin geofence", 128, optional=True)
+        start = _time(payload.get("windowStart"), "Window start")
+        end = _time(payload.get("windowEnd"), "Window end")
+        actor = _text(payload.get("actor", "dispatcher"), "Operator", 80)
         request = _text(payload.get("requestId"), "requestId", 128, optional=True)
         maximum = payload.get("maxDwellMinutes")
         if not (type(maximum) in (int, float) and 0 < maximum <= 1440):
-            raise DispatchError(400, "停留上限须在 0 到 1440 分钟之间且大于 0")
+            raise DispatchError(400, "The dwell limit must be greater than 0 and at most 1,440 minutes.")
         if end <= start:
-            raise DispatchError(400, "窗口结束时间须晚于起始时间")
+            raise DispatchError(400, "The window end must be later than its start.")
         if origin is not None and origin == zone:
-            raise DispatchError(400, "上一站和目的地须使用不同围栏")
+            raise DispatchError(400, "Choose distinct origin and destination geofences.")
         values = (title, vehicle, zone, origin, start, end, float(maximum))
         fingerprint = _fingerprint(*values)
         request_fingerprint = _fingerprint(fingerprint, actor)
@@ -292,9 +292,9 @@ class DispatchStore:
             row = db.execute("SELECT * FROM dispatch_task WHERE fingerprint = ?", (fingerprint,)).fetchone()
             if row is None:
                 if vehicle not in vehicle_ids:
-                    raise DispatchError(400, "请选择已知车辆")
+                    raise DispatchError(400, "Select a known vehicle.")
                 if zone not in zone_ids or (origin is not None and origin not in zone_ids):
-                    raise DispatchError(400, "请选择已配置的围栏")
+                    raise DispatchError(400, "Select a configured geofence.")
                 identifier = uuid4().hex
                 db.execute(
                     """INSERT INTO dispatch_task
@@ -476,24 +476,24 @@ class DispatchStore:
     def _read_alert(db, alert_id):
         row = db.execute(_ALERT_COLUMNS + " WHERE a.id = ?", (alert_id,)).fetchone()
         if row is None:
-            raise DispatchError(404, "找不到告警")
+            raise DispatchError(404, "Alert not found.")
         return row
 
     def update_alert(self, alert_id, payload, now_seconds):
         if not isinstance(payload, dict):
-            raise DispatchError(400, "告警操作须为 JSON 对象")
+            raise DispatchError(400, "The alert action must be a JSON object.")
         action = payload.get("action")
         if action not in ("acknowledge", "assign", "close"):
-            raise DispatchError(400, "请选择确认、分派或关闭")
-        actor = _text(payload.get("actor"), "操作人", 80)
-        note = _text(payload.get("note"), "处理说明", 500, optional=action != "close")
-        assignee = _text(payload.get("assignee"), "负责人", 80, optional=action != "assign")
+            raise DispatchError(400, "Choose acknowledge, assign, or close.")
+        actor = _text(payload.get("actor"), "Operator", 80)
+        note = _text(payload.get("note"), "Action note", 500, optional=action != "close")
+        assignee = _text(payload.get("assignee"), "Assignee", 80, optional=action != "assign")
         if action != "assign" and assignee is not None:
-            raise DispatchError(400, "只有分派操作可以指定负责人")
+            raise DispatchError(400, "An assignee is allowed only for an assign action.")
         request = _text(payload.get("requestId"), "requestId", 128, optional=True)
         version = payload.get("version")
         if version is not None and (type(version) is not int or not 0 < version < 2**63):
-            raise DispatchError(400, "version 须为正整数")
+            raise DispatchError(400, "The version must be a positive integer.")
         scope = f"update_alert:{alert_id}"
         fingerprint = _fingerprint(action, actor, note, assignee)
         with self._transaction() as db:
@@ -501,7 +501,7 @@ class DispatchStore:
             prior = self._prior_request(db, scope, request, fingerprint)
             if prior is None:
                 if version is not None and row["version"] != version:
-                    raise DispatchError(409, "告警已被其他操作更新，请刷新后重试")
+                    raise DispatchError(409, "The alert has changed. Refresh and try again.")
                 # Keep resolution time distinct from telemetry recovery and
                 # keep equivalent retries from duplicating the operator audit.
                 last = db.execute(
@@ -513,7 +513,7 @@ class DispatchStore:
                 if not retry:
                     state = row["state"]
                     if state == "closed" or (action == "acknowledge" and state != "open"):
-                        raise DispatchError(409, "告警当前状态不允许该操作")
+                        raise DispatchError(409, "This action is unavailable in the alert's current state.")
                     next_state = {"acknowledge": "acknowledged", "assign": "in_progress", "close": "closed"}[action]
                     db.execute(
                         """UPDATE dispatch_alert SET state = ?, assignee = ?, resolved_at = ?,

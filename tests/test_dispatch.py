@@ -32,7 +32,7 @@ def presence(seconds, dwell, *, vehicle="A", zone="dock", estimated=False, stale
 
 def task_input(**fields):
     return {
-        "title": "北站卸货", "vehicleId": "A", "zoneId": "dock",
+        "title": "\u5317\u7ad9\u5378\u8d27", "vehicleId": "A", "zoneId": "dock",
         "windowStart": instant(20), "windowEnd": instant(60), "maxDwellMinutes": 0.5, **fields,
     }
 
@@ -74,8 +74,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(snapshot["metrics"]["openAlerts"], 3)
 
     def test_one_entry_matches_closest_window_and_no_departure_after_unobserved_gap(self):
-        pending = self.create(title="更早的任务", windowStart=instant(2), windowEnd=instant(15))
-        matched = self.create(title="目的地任务")
+        pending = self.create(title="\u66f4\u65e9\u7684\u4efb\u52a1", windowStart=instant(2), windowEnd=instant(15))
+        matched = self.create(title="\u76ee\u7684\u5730\u4efb\u52a1")
         work = self.sync(30, transition(30, "enter"))
         by_id = {task["id"]: task for task in work["tasks"]}
         self.assertEqual(by_id[pending["id"]]["status"], "overdue")
@@ -139,12 +139,12 @@ class DispatchTests(unittest.TestCase):
         self.create()
         late, = self.sync(70)["alerts"]
         self.assertEqual(late["version"], 1)
-        ack_input = {"action": "acknowledge", "actor": "阿文", "version": 1, "requestId": "ack-once"}
+        ack_input = {"action": "acknowledge", "actor": "\u963f\u6587", "version": 1, "requestId": "ack-once"}
         ack = self.store.update_alert(late["id"], ack_input, BASE + 76)
         self.assertEqual((ack["status"], ack["version"]), ("acknowledged", 2))
         self.assertEqual(self.store.snapshot(BASE + 76)["metrics"]["medianTimeToAckSeconds"], 6)
         assigned = self.store.update_alert(late["id"], {
-            "action": "assign", "actor": "阿文", "assignee": "Amy", "version": 2,
+            "action": "assign", "actor": "\u963f\u6587", "assignee": "Amy", "version": 2,
         }, BASE + 78)
         self.assertEqual((assigned["status"], assigned["version"], assigned["assignee"]), ("in_progress", 3, "Amy"))
         refreshed_retry = self.store.update_alert(late["id"], ack_input, BASE + 79)
@@ -152,7 +152,7 @@ class DispatchTests(unittest.TestCase):
 
         with self.assertRaises(DispatchError) as stale:
             self.store.update_alert(late["id"], {
-                "action": "close", "actor": "Sam", "version": 2, "note": "已联络司机",
+                "action": "close", "actor": "Sam", "version": 2, "note": "\u5df2\u8054\u7edc\u53f8\u673a",
             }, BASE + 80)
         self.assertEqual(stale.exception.status, 409)
         with self.assertRaises(DispatchError) as missing_note:
@@ -161,7 +161,7 @@ class DispatchTests(unittest.TestCase):
             }, BASE + 80)
         self.assertEqual(missing_note.exception.status, 400)
         closed = self.store.update_alert(late["id"], {
-            "action": "close", "actor": "Sam", "note": "已联络司机", "version": 3,
+            "action": "close", "actor": "Sam", "note": "\u5df2\u8054\u7edc\u53f8\u673a", "version": 3,
         }, BASE + 81)
         self.assertEqual((closed["status"], closed["conditionActive"]), ("closed", True))
         after = self.sync(90, transition(90, "enter"))
@@ -194,7 +194,7 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(len({task["id"] for task in created}), 1)
                 self.assertEqual(self.create(store=store)["id"], created[0]["id"])
                 with self.assertRaises(DispatchError) as conflict:
-                    self.create(store=store, requestId="task-once", title="其他任务")
+                    self.create(store=store, requestId="task-once", title="\u5176\u4ed6\u4efb\u52a1")
                 self.assertEqual(conflict.exception.status, 409)
                 store.sync(BASE + 85, {"occupancy": []}, [transition(82, "enter")])
             finally:
@@ -216,7 +216,7 @@ class DispatchTests(unittest.TestCase):
         for bad in (
             {"windowEnd": instant(1)}, {"maxDwellMinutes": True}, {"maxDwellMinutes": float("nan")},
             {"zoneId": "fake"}, {"vehicleId": "unknown"}, {"originZoneId": "dock"},
-            {"title": "台账\x00"},
+            {"title": "\u53f0\u8d26\x00"},
         ):
             with self.subTest(bad=bad), self.assertRaises(DispatchError) as invalid:
                 self.create(**bad)

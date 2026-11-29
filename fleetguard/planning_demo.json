@@ -1,51 +1,68 @@
 {
   "now": 0,
+  "vehicleProfile": {
+    "lengthM": 12,
+    "widthM": 2.6,
+    "heightM": 4,
+    "grossWeightKg": 32000,
+    "axleLoadKg": 11000,
+    "hazmat": false,
+    "fuelLitersPer100Km": 34
+  },
   "sites": [
     {
       "id": "A",
-      "name": "出发仓 A",
+      "name": "Origin Depot A",
+      "kind": "warehouse",
       "latitude": 11.8643,
       "longitude": 75.3553
     },
     {
       "id": "D",
-      "name": "出发仓 D",
+      "name": "Origin Depot D",
+      "kind": "warehouse",
       "latitude": 11.9769,
       "longitude": 75.3844
     },
     {
       "id": "B",
-      "name": "中转站 B",
+      "name": "Transfer Hub B",
+      "kind": "hub",
       "latitude": 11.9439,
       "longitude": 75.5529
     },
     {
       "id": "C",
-      "name": "交付站 C",
+      "name": "Delivery Site C",
+      "kind": "customer",
       "latitude": 11.7908,
       "longitude": 75.7418
     },
     {
       "id": "F",
-      "name": "交付站 F",
+      "name": "Delivery Site F",
+      "kind": "customer",
       "latitude": 12.0718,
       "longitude": 75.6976
     },
     {
       "id": "E",
-      "name": "待命点 E",
+      "name": "Staging Site E",
+      "kind": "staging",
       "latitude": 11.9028,
       "longitude": 75.4694
     },
     {
       "id": "G",
-      "name": "待命点 G",
+      "name": "Staging Site G",
+      "kind": "staging",
       "latitude": 12.0031,
       "longitude": 75.5224
     },
     {
       "id": "H",
-      "name": "待命点 H",
+      "name": "Staging Site H",
+      "kind": "staging",
       "latitude": 11.995,
       "longitude": 75.6651
     }

@@ -1,5 +1,6 @@
 """Planning session shared by the dashboard, replay and Condense worker."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -11,22 +12,24 @@ from threading import RLock
 
 from .geofence import _segment_distance
 from .optimizer import compare_strategies
+from .planning_english import localize_legacy_planning_view
 from .planning_scenario import demo_scenario, load_scenario, public_scenario, scenario_from_json
 from .quality import distance_m
-from .road_cost import RoadCostModel, RouteProviderError, route_provider_from_env
-from .telemetry import iso_timestamp, parse_timestamp
+from .road_cost import RoadCostModel, RoadPositionMatcher, RouteProvider, RouteProviderError, route_provider_from_env
+from .telemetry import _vehicle_status, iso_timestamp, parse_timestamp
 
 
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,100}")
 _DETAILS = {
-    "shipment_created": "新增订单，重新分配车辆和月台",
-    "inbound_eta_updated": "上游车辆 ETA 变化，重新计算接驳",
-    "inbound_started": "上游车辆已经出发，固定已执行的路线",
-    "vehicle_updated": "车辆可用状态或剩余燃油变化",
-    "dock_updated": "月台释放时间变化，重新安排装卸",
-    "cargo_ready": "装卸实况更新，按实际货物就绪时间规划",
-    "plan_locked": "调度员锁定计划及其车辆和月台占用",
-    "advance_clock": "演示时钟推进，重新评估剩余时间",
+    "site_configured": "A site was added to the planning network.",
+    "shipment_created": "Shipment added. Replanning vehicle and dock assignments.",
+    "inbound_eta_updated": "Inbound ETA changed. Replanning the transfer.",
+    "inbound_started": "The inbound truck departed. Its route is fixed.",
+    "vehicle_updated": "Vehicle availability or fuel level changed.",
+    "dock_updated": "Dock availability changed. Rescheduling loading and unloading.",
+    "cargo_ready": "Cargo readiness reported. Planning from the observed ready time.",
+    "plan_locked": "The dispatcher locked the plan and its vehicle and dock reservations.",
+    "advance_clock": "The demo clock advanced. Rechecking the remaining time.",
 }
 
 
@@ -38,7 +41,7 @@ class PlanningError(ValueError):
 
 def _number(value, low, high):
     if type(value) not in (int, float) or not low <= value <= high:
-        raise PlanningError("数值超出模拟规划范围")
+        raise PlanningError("The value is outside the planning range.")
     return value
 
 
@@ -47,7 +50,7 @@ def _instant(value):
         try:
             value = parse_timestamp(value)
         except ValueError:
-            raise PlanningError("时间须为带时区的 ISO 8601 或 Unix 秒") from None
+            raise PlanningError("Use an ISO 8601 timestamp with a time zone or Unix seconds.") from None
     return _number(value, 0, 253402300799)
 
 
@@ -55,12 +58,12 @@ def _lookup(items, identifier):
     for item in items:
         if item["id"] == identifier:
             return item
-    raise PlanningError("订单、站点、月台或车辆不存在", 404)
+    raise PlanningError("Shipment, site, dock, or vehicle not found.", 404)
 
 
 def _identifier(value):
     if not isinstance(value, str) or not _ID.fullmatch(value):
-        raise PlanningError("编号须为 1 至 100 位字母、数字或 ._:-")
+        raise PlanningError("IDs must contain 1 to 100 ASCII letters, digits, or the characters ._:-.")
     return value
 
 
@@ -68,30 +71,65 @@ def _canonical_event(event):
     try:
         return json.dumps(event, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     except (ValueError, TypeError, RecursionError):
-        raise PlanningError("业务事件须为有效 JSON") from None
+        raise PlanningError("The business event must be valid JSON.") from None
 
 
-def prepare_routes(scenario, environ):
-    provider = route_provider_from_env(environ)
+def _needed_routes(scenario):
+    shipments = scenario["shipments"]
+    origins = {vehicle["siteId"] for vehicle in scenario["vehicles"]}
+    origins.update(order["destinationId"] for order in shipments)
+    pairs = {(site, order["hubId"]) for site in origins for order in shipments if site != order["hubId"]}
+    for shipment in shipments:
+        pairs.update({(shipment["originId"], shipment["hubId"]), (shipment["hubId"], shipment["destinationId"])})
+    return pairs
+
+
+def prepare_routes(scenario, provider, *, demo=False, refresh=False):
     if provider.mode == "offline":
         return
-    profile = scenario.get("vehicleProfile")
+    profile = scenario.get("vehicleProfile", {})
     sites = {site["id"]: site for site in scenario["sites"]}
-    pairs = {(route["fromId"], route["toId"]) for route in scenario["routes"]}
-    for shipment in scenario["shipments"]:
-        hub = shipment["hubId"]
-        pairs.update({(shipment["originId"], hub), (hub, shipment["destinationId"])})
-        pairs.update((vehicle["siteId"], hub) for vehicle in scenario["vehicles"] if vehicle["siteId"] != hub)
-    routes = []
-    failures = 0
-    for origin, destination in sorted(pairs):
+    present = {(route["fromId"], route["toId"]) for route in scenario["routes"] if route.get("hgvAllowed") is True}
+    pairs = _needed_routes(scenario)
+    if refresh:
+        pairs |= present
+    else:
+        pairs -= present
+    pairs = sorted(pair for pair in pairs if all(site in sites for site in pair))
+    if not pairs:
+        return
+
+    def fetch(pair):
+        origin, destination = map(sites.__getitem__, pair)
         try:
-            routes.extend(provider.candidates(sites[origin], sites[destination], vehicle=profile))
+            candidates = provider.candidates(origin, destination, vehicle=profile)
         except RouteProviderError:
-            failures += 1
-    found = {(route["fromId"], route["toId"]) for route in routes if route["hgvAllowed"] is True}
-    scenario["routes"] = [*routes, *(route for route in scenario["routes"] if (route["fromId"], route["toId"]) not in found)]
-    scenario["routeProvider"] = {"mode": provider.mode, "failedPairs": failures, "verifiedPairs": len(found)}
+            return []
+        usable = []
+        for route in candidates:
+            if demo and route["estimateSource"] == "demo_straight_line":
+                route = {**route, "hgvAllowed": True, "restrictionEvidence": "demo_assumption"}
+            if route["hgvAllowed"] is True and route.get("fuelLiters", 0) and route["distanceKm"] > 0:
+                usable.append(route)
+        return usable
+
+    if provider.mode == "ors":
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            by_pair = dict(zip(pairs, pool.map(fetch, pairs)))
+    else:
+        by_pair = {pair: fetch(pair) for pair in pairs}
+    replaced = {pair for pair, routes in by_pair.items() if routes}
+    existing = [route for route in scenario["routes"] if (route["fromId"], route["toId"]) not in replaced]
+    new = [route for pair in pairs for route in by_pair[pair]]
+    if len(existing) + len(new) > 240:
+        raise PlanningError("The route catalog exceeds 240 candidates.")
+    scenario["routes"] = [*existing, *new]
+    scenario["routeProvider"] = {
+        "mode": provider.mode,
+        "failedPairs": len(by_pair) - len(replaced),
+        "verifiedPairs": len({(route["fromId"], route["toId"]) for route in scenario["routes"]
+                              if route.get("estimateSource") == "openrouteservice_hgv"}),
+    }
 
 
 def planning_from_env(environ=None, *, default_mode="off"):
@@ -111,8 +149,8 @@ def planning_from_env(environ=None, *, default_mode="off"):
         scenario = load_scenario(path)
     else:
         raise PlanningError("Live optimization requires a configured scenario")
-    prepare_routes(scenario, env)
-    return PlanningSession(scenario, mode=mode, state_path=env.get("FLEET_OPTIMIZATION_STATE_PATH"))
+    provider = route_provider_from_env(env)
+    return PlanningSession(scenario, mode=mode, state_path=env.get("FLEET_OPTIMIZATION_STATE_PATH"), provider=provider)
 
 
 def _fuel_left(vehicle):
@@ -134,13 +172,15 @@ def _plan_signature(plan):
 
 
 class PlanningSession:
-    def __init__(self, scenario, *, mode="demo", state_path=None):
+    def __init__(self, scenario, *, mode="demo", state_path=None, provider=None):
         self.mode = mode
         self._lock = RLock()
         self._learner = RoadCostModel()
         self._telemetry = {}
         self._fuel_samples = {}
-        self._initial_routes = deepcopy(scenario["routes"])
+        self._provider = provider or RouteProvider()
+        self._new_route_provider = RouteProvider("demo") if mode == "demo" and self._provider.mode == "offline" else self._provider
+        self._road_matching = RoadPositionMatcher()
         self._last_telemetry_plan = float("-inf")
         self._pending_fuel = {}
         self._pending_eta = {}
@@ -148,14 +188,19 @@ class PlanningSession:
         self._path = Path(state_path) if state_path else None
         if self._path and self._path.is_file():
             self._state = json.loads(self._path.read_text(encoding="utf-8"))
+            if mode == "demo" and "vehicleProfile" in scenario:
+                self._state["scenario"].setdefault("vehicleProfile", deepcopy(scenario["vehicleProfile"]))
         else:
             scenario = deepcopy(scenario)
+            if self._provider.mode == "ors":
+                prepare_routes(scenario, self._provider, demo=mode == "demo", refresh=True)
             baseline = compare_strategies(scenario)
             self._state = {
                 "scenario": scenario, "baseline": baseline, "locked": {}, "history": [], "receipts": {},
                 "revision": 1, "previousPlan": None, "reason": baseline["recommendationReason"],
             }
             self._save(self._state)
+        self._initial_routes = deepcopy(self._state["scenario"]["routes"])
 
     def _save(self, state):
         if self._path:
@@ -174,21 +219,60 @@ class PlanningSession:
         self._state = state
 
     @staticmethod
+    def _configure_site(scenario, source):
+        if not isinstance(source, dict):
+            raise PlanningError("Provide a site object.")
+        identifier = _identifier(source.get("id"))
+        if any(item["id"] == identifier for item in scenario["sites"]):
+            raise PlanningError("This site ID already exists.", 409)
+        name = source.get("name")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise PlanningError("Enter a site name of 1 to 80 characters.")
+        kind = source.get("kind")
+        if kind not in ("warehouse", "hub", "customer", "staging") or len(scenario["sites"]) >= 40:
+            raise PlanningError("Choose a supported site type. The catalog holds up to 40 sites.")
+        site = {"id": identifier, "name": name.strip(), "kind": kind,
+                "latitude": _number(source.get("latitude"), -90, 90),
+                "longitude": _number(source.get("longitude"), -180, 180)}
+        if kind == "hub":
+            docks = source.get("docks")
+            if len(scenario["hubs"]) >= 10 or not isinstance(docks, list) or not 1 <= len(docks) <= 8:
+                raise PlanningError("A new hub needs 1 to 8 docks. Configure up to 10 hubs.")
+            new_docks = []
+            for dock in docks:
+                if not isinstance(dock, dict):
+                    raise PlanningError("Each dock must be an object.")
+                dock_id = _identifier(dock.get("id"))
+                role = dock.get("role", "both")
+                if role not in ("load", "unload", "both") or any(d["id"] == dock_id for d in new_docks):
+                    raise PlanningError("Provide unique dock IDs and a valid dock role.")
+                row = {"id": dock_id, "role": role, "availableAt": _instant(dock.get("availableAt", scenario["now"]))}
+                if "handlingMinutes" in dock:
+                    row["handlingMinutes"] = _number(dock["handlingMinutes"], 1, 240)
+                new_docks.append(row)
+            scenario["hubs"].append({
+                "id": identifier, "docks": new_docks,
+                "unloadMinutes": _number(source.get("unloadMinutes", 15), 1, 240),
+                "loadMinutes": _number(source.get("loadMinutes", 10), 1, 240),
+            })
+        scenario["sites"].append(site)
+
+    @staticmethod
     def _shipments(state, event):
         scenario = state["scenario"]
         source = event.get("shipment")
         if not isinstance(source, dict):
-            raise PlanningError("缺少订单信息")
+            raise PlanningError("Shipment details are required.")
         if len(scenario["shipments"]) >= 4:
-            raise PlanningError("当前原型最多同时规划 4 个订单", 409)
+            raise PlanningError("This planner supports up to four simultaneous shipments.", 409)
         identifier = _identifier(source.get("id"))
         if any(row["id"] == identifier for row in scenario["shipments"]):
-            raise PlanningError("订单编号已存在", 409)
+            raise PlanningError("The shipment ID already exists.", 409)
         shipment = {key: _identifier(source.get(key)) for key in (
             "id", "originId", "hubId", "destinationId", "inboundVehicleId",
         )}
         if len({shipment["originId"], shipment["hubId"], shipment["destinationId"]}) != 3:
-            raise PlanningError("出发仓、中转站和目的地必须不同")
+            raise PlanningError("Choose distinct origin, transfer hub, and destination sites.")
         for key in ("originId", "destinationId"):
             _lookup(scenario["sites"], shipment[key])
         _lookup(scenario["hubs"], shipment["hubId"])
@@ -197,48 +281,54 @@ class PlanningSession:
         shipment["priority"] = _number(source.get("priority", 1), 1, 10)
         if "requiresTransfer" in source:
             if type(source["requiresTransfer"]) is not bool:
-                raise PlanningError("requiresTransfer 须为布尔值")
+                raise PlanningError("requiresTransfer must be a Boolean.")
             shipment["requiresTransfer"] = source["requiresTransfer"]
         shipment["releaseAt"] = _instant(source.get("releaseAt"))
         shipment["deadlineAt"] = _instant(source.get("deadlineAt"))
         if shipment["deadlineAt"] <= shipment["releaseAt"]:
-            raise PlanningError("交付期限必须晚于放行时间")
+            raise PlanningError("The delivery deadline must be later than release time.")
         scenario["shipments"].append(shipment)
 
     def _update_event(self, state, event):
         kind = event["type"]
         scenario = state["scenario"]
-        if kind == "shipment_created":
+        if kind == "site_configured":
+            self._configure_site(scenario, event.get("site"))
+        elif kind == "shipment_created":
             self._shipments(state, event)
+            prepare_routes(scenario, self._new_route_provider, demo=self.mode == "demo")
         elif kind == "vehicle_updated":
             row = _lookup(scenario["vehicles"], event.get("vehicleId"))
             if "available" in event:
                 if type(event["available"]) is not bool:
-                    raise PlanningError("available 须为布尔值")
+                    raise PlanningError("available must be a Boolean.")
                 row["available"] = event["available"]
             if "fuelPercent" in event:
                 row["fuelPercent"] = _number(event["fuelPercent"], 0, 100)
             if "availableAt" in event:
                 row["availableAt"] = _instant(event["availableAt"])
-            if not {"available", "fuelPercent", "availableAt"} & event.keys():
-                raise PlanningError("缺少车辆变化字段")
+            if "siteId" in event:
+                row["siteId"] = _lookup(scenario["sites"], event["siteId"])["id"]
+                prepare_routes(scenario, self._new_route_provider, demo=self.mode == "demo")
+            if not {"available", "fuelPercent", "availableAt", "siteId"} & event.keys():
+                raise PlanningError("Provide at least one vehicle update.")
         elif kind == "dock_updated":
             hub = _lookup(scenario["hubs"], event.get("hubId"))
             dock = _lookup(hub["docks"], event.get("dockId"))
             dock["availableAt"] = _instant(event.get("availableAt"))
         elif kind == "advance_clock":
             if self.mode != "demo":
-                raise PlanningError("演示时钟只适用于模拟场景", 409)
+                raise PlanningError("The clock control is available in demo mode.", 409)
             scenario["now"] += _number(event.get("minutes"), 0.1, 180) * 60
         else:
             shipment_id = event.get("shipmentId")
             shipment = _lookup(scenario["shipments"], shipment_id)
             if kind == "plan_locked":
                 if "expectedRevision" in event and event["expectedRevision"] != state["revision"]:
-                    raise PlanningError("计划已更新，请重新核对后锁定", 409)
+                    raise PlanningError("The plan has changed. Review it before locking.", 409)
                 plan = next((item for item in _active_plan(state["baseline"])["plans"] if item["shipmentId"] == shipment_id), None)
                 if not plan:
-                    raise PlanningError("此订单当前没有可锁定的可行计划", 409)
+                    raise PlanningError("There is no feasible plan to lock for this shipment.", 409)
                 state["locked"][shipment_id] = deepcopy(plan)
             elif kind == "inbound_eta_updated":
                 shipment["inboundDelayMinutes"] = _number(event.get("delayMinutes"), 0, 360)
@@ -246,7 +336,7 @@ class PlanningSession:
                 route_id = _identifier(event.get("routeId"))
                 route = _lookup(scenario["routes"], route_id)
                 if (route["fromId"], route["toId"]) != (shipment["originId"], shipment["hubId"]):
-                    raise PlanningError("上游路线必须连接出发站及中转站")
+                    raise PlanningError("The inbound route must connect the origin and transfer hub.")
                 shipment["inboundStartedAt"] = _instant(event.get("at", scenario["now"]))
                 shipment["inboundRouteId"] = route_id
             elif kind == "cargo_ready":
@@ -270,13 +360,13 @@ class PlanningSession:
     def apply(self, event):
         kind = event.get("type") if isinstance(event, dict) else None
         if not isinstance(kind, str) or kind not in _DETAILS:
-            raise PlanningError("未知的业务事件类型")
+            raise PlanningError("The business event type is unknown.")
         event_id = _identifier(event.get("eventId"))
         fingerprint = sha256(_canonical_event(event).encode("ascii")).hexdigest()
         with self._lock:
             if previous := self._state["receipts"].get(event_id):
                 if previous != fingerprint:
-                    raise PlanningError("相同事件编号已用于不同内容", 409)
+                    raise PlanningError("This event ID was already used with a different payload.", 409)
                 return self.view()
             state = deepcopy(self._state)
             if "at" in event and self.mode == "live":
@@ -285,6 +375,12 @@ class PlanningSession:
             self._plan(state, _DETAILS[kind], kind=kind, at=state["scenario"]["now"], event_id=event_id)
             state["receipts"][event_id] = fingerprint
             self._save(state)
+            known = {route["id"] for route in self._initial_routes}
+            self._initial_routes.extend(deepcopy(route) for route in state["scenario"]["routes"] if route["id"] not in known)
+            if kind == "vehicle_updated" and "fuelPercent" in event:
+                self._pending_fuel.pop(event["vehicleId"], None)
+            if kind in {"inbound_eta_updated", "cargo_ready"}:
+                self._pending_eta.pop(event["shipmentId"], None)
             return self.view()
 
     def _update_telemetry(self, event, seconds, vehicle):
@@ -305,6 +401,7 @@ class PlanningSession:
         fuel_percent = event.get("fuelLevelPct")
         row.update({
             "vehicleId": vehicle_id, "observedAt": seconds, "latitude": event["latitude"], "longitude": event["longitude"],
+            "status": _vehicle_status(event),
             "speedKmh": event.get("speedKmh"), "fuelPercent": fuel_percent, "odometerKm": odometer,
             "remainingFuelLiters": round(vehicle["tankLiters"] * fuel_percent / 100, 4) if fuel_percent is not None else None,
         })
@@ -413,19 +510,19 @@ class PlanningSession:
             next_scenario["now"] = max(seconds, scenario["now"])
             reasons = []
             if self._pending_fuel:
-                reasons.append("燃油更新")
+                reasons.append("Fuel level updated")
                 for row in next_scenario["vehicles"]:
                     if row["id"] in self._pending_fuel:
                         row["fuelPercent"] = self._pending_fuel[row["id"]]
             if self._pending_eta:
-                reasons.append("上游 ETA 更新")
+                reasons.append("Inbound ETA updated")
                 for shipment in next_scenario["shipments"]:
                     if shipment["id"] in self._pending_eta:
                         shipment["inboundDelayMinutes"] = self._pending_eta[shipment["id"]]
             if learned:
-                reasons.append("道路成本更新")
+                reasons.append("Road costs updated")
                 next_scenario["routes"] = learned
-            changed = self._plan(state, "、".join(reasons), kind="telemetry_updated", at=seconds)
+            changed = self._plan(state, ", ".join(reasons), kind="telemetry_updated", at=seconds)
             self._save(state)
             self._last_telemetry_plan = seconds
             self._pending_fuel.clear()
@@ -443,7 +540,7 @@ class PlanningSession:
             road_now = max((row["observedAt"] for row in self._telemetry.values()), default=now)
             road_stats = [
                 {key: value for key, value in self._learner.estimate(
-                    route, vehicle_type=kind, departure_at=now, now_seconds=max(now, road_now),
+                    route, vehicle_type=kind, departure_at=now, now_seconds=max(now, road_now), include_sections=True,
                 ).items() if key != "coordinates"}
                 for route in self._initial_routes for kind in types
             ]
@@ -454,12 +551,16 @@ class PlanningSession:
                 "baselineStrategy": "fastest_fixed", "fuelSavedLiters": round(reference_fuel - fuel, 4),
                 "fuelSavedPct": round(100 * (reference_fuel - fuel) / reference_fuel, 2) if reference_fuel else None,
             } if fuel is not None and reference_fuel is not None else None
-            return deepcopy({
+            return localize_legacy_planning_view(deepcopy({
                 "enabled": True, "mode": self.mode, "generatedAt": iso_timestamp(now), "revision": current["revision"],
                 "scenario": public_scenario(scenario), "plan": plan, "baseline": baseline, "previousPlan": current["previousPlan"],
                 "recommendationReason": current["reason"], "eventHistory": list(reversed(current["history"])), "roadStats": road_stats,
                 "telemetry": self._telemetry, "lockedShipments": sorted(current["locked"]), "comparison": savings,
-            })
+            }))
+
+    def match_road_position(self, point):
+        with self._lock:
+            return self._road_matching.match(point, self._state["scenario"]["routes"])
 
 
 class RemotePlanning:
@@ -468,13 +569,14 @@ class RemotePlanning:
     def __init__(self):
         self._view = None
         self._lock = RLock()
+        self._road_matching = RoadPositionMatcher()
 
     def accept(self, envelope):
         if not isinstance(envelope, dict) or envelope.get("event_type") != "optimization_result":
-            raise PlanningError("无效的优化结果消息")
+            raise PlanningError("The optimization result message is invalid.")
         snapshot = envelope.get("snapshot")
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("plan"), dict) or not isinstance(snapshot.get("scenario"), dict):
-            raise PlanningError("无效的优化结果")
+            raise PlanningError("The optimization result is invalid.")
         with self._lock:
             self._view = snapshot
 
@@ -482,7 +584,12 @@ class RemotePlanning:
         with self._lock:
             if self._view is None:
                 return {"enabled": True, "mode": "remote", "waiting": True}
-            return {**deepcopy(self._view), "mode": "remote", "enabled": True}
+            return localize_legacy_planning_view({**deepcopy(self._view), "mode": "remote", "enabled": True})
 
     def observe(self, event, quality):
         return False
+
+    def match_road_position(self, point):
+        with self._lock:
+            routes = self._view["scenario"].get("routes", ()) if self._view else ()
+            return self._road_matching.match(point, routes)

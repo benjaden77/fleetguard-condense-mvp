@@ -1,7 +1,11 @@
 """Rebuild derived dashboard views from retained telemetry when necessary."""
 
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 
+from .geofence import GeofenceEngine
 from .intelligence import FleetIntelligence
 from .telemetry import _vehicle_status, iso_timestamp, latest_vehicles, parse_timestamp
 
@@ -11,9 +15,13 @@ def public_point(point):
 
 
 class DashboardIntelligence:
-    def __init__(self, options, *, collect_dispatch=False, planning=None):
+    def __init__(self, options, *, collect_dispatch=False, planning=None, geography_path=None):
         self._options = options
         self._planning = planning
+        self._geography_path = Path(geography_path) if geography_path else None
+        if self._geography_path and self._geography_path.is_file():
+            saved = json.loads(self._geography_path.read_text(encoding="utf-8"))
+            self._options.update(zones=saved["zones"], routes=saved["routes"])
         self._lock = Lock()
         self._snapshot = None
         self._events = ()
@@ -66,6 +74,8 @@ class DashboardIntelligence:
                         positionTimestamp=trusted.get("timestamp"),
                         quality={key: quality[key] for key in ("trusted", "score", "reasons")},
                     )
+                    if self._planning is not None and (position := self._planning.match_road_position(vehicle)):
+                        vehicle["roadPosition"] = position
                 vehicles[index] = vehicle
             return vehicles
 
@@ -78,6 +88,33 @@ class DashboardIntelligence:
         with self._lock:
             self._update(snapshot, now)
             return {"generatedAt": iso_timestamp(now), **self._engine.snapshot(now)}
+
+    def add_geography(self, payload):
+        """Add rules without altering existing dispatch references or replaying old crossings."""
+        if not isinstance(payload, dict) or not payload or payload.keys() - {"zones", "routes"}:
+            raise ValueError("Provide one or more zones or routes.")
+        if any(not isinstance(rows, list) for rows in payload.values()) or not any(payload.values()):
+            raise ValueError("Zones and routes must be arrays with at least one new rule.")
+        with self._lock:
+            next_config = {key: [*self._options[key], *payload.get(key, [])] for key in ("zones", "routes")}
+            if any(len(rows) > 64 for rows in next_config.values()):
+                raise ValueError("Use up to 64 geofences and 64 route corridors.")
+            validated = GeofenceEngine(**next_config, **self._options["geofence_options"])
+            if self._geography_path:
+                self._geography_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = None
+                try:
+                    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self._geography_path.parent, delete=False) as file:
+                        temporary = Path(file.name)
+                        json.dump(next_config, file, allow_nan=False, ensure_ascii=False)
+                    temporary.replace(self._geography_path)
+                finally:
+                    if temporary:
+                        temporary.unlink(missing_ok=True)
+            self._options.update(next_config)
+            self._engine.geofence.zones = validated.zones
+            self._engine.geofence.routes = validated.routes
+            return {"zoneCount": len(validated.zones), "routeCount": len(validated.routes)}
 
     def dispatch_view(self, snapshot, now, stale_ms):
         """Supply trusted crossings independently of the bounded dashboard event history."""

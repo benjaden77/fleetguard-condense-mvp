@@ -8,11 +8,88 @@ from condense.routing import Destinations, telemetry_routes
 from fleetguard.intelligence import FleetIntelligence
 from fleetguard.planning import PlanningError, PlanningSession, RemotePlanning
 from fleetguard.planning_scenario import demo_scenario
+from fleetguard.road_cost import RoadPositionMatcher
 from fleetguard.telemetry import iso_timestamp, normalize_event
 from test_server import request, running_server
 
 
 class PlanningIntegrationTests(unittest.TestCase):
+    def test_custom_origin_hub_destination_have_routes_and_separate_dock_roles(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "planning.json"
+            scenario = demo_scenario()
+            session = PlanningSession(scenario, state_path=path)
+            for site in [
+                {"id": "new-warehouse", "name": "New warehouse", "kind": "warehouse", "latitude": 11.89, "longitude": 75.48},
+                {"id": "new-hub", "name": "New hub", "kind": "hub", "latitude": 11.9, "longitude": 75.495, "docks": [
+                    {"id": "receipt", "role": "unload", "handlingMinutes": 7},
+                    {"id": "dispatch", "role": "load", "handlingMinutes": 6},
+                ]},
+                {"id": "new-customer", "name": "New customer", "kind": "customer", "latitude": 11.91, "longitude": 75.51},
+            ]:
+                session.apply({"type": "site_configured", "eventId": site["id"], "site": site})
+            session.apply({"type": "vehicle_updated", "eventId": "stage", "vehicleId": "TRUCK_005", "siteId": "new-warehouse"})
+            request = {"type": "shipment_created", "eventId": "new-order", "shipment": {
+                "id": "ORDER_NEW", "originId": "new-warehouse", "hubId": "new-hub", "destinationId": "new-customer",
+                "inboundVehicleId": "TRUCK_005", "cargoKg": 4000, "releaseAt": scenario["now"] + 10800,
+                "deadlineAt": scenario["now"] + 21600,
+            }}
+            result = session.apply(request)
+            plan = next(row for row in result["plan"]["plans"] if row["shipmentId"] == "ORDER_NEW")
+            for activity, dock, duration in (("unload", "receipt", 7), ("load", "dispatch", 6)):
+                reservation = next(item for item in plan["dockReservations"] if item["activity"] == activity)
+                self.assertEqual(reservation["dockId"], dock)
+                self.assertEqual(reservation["endAt"] - reservation["startAt"], duration * 60)
+            self.assertIn("demo_straight_line", plan["estimateSources"])
+            self.assertEqual(PlanningSession(scenario, state_path=path).view()["plan"], result["plan"])
+
+    def test_live_fuel_replans_and_preserves_observed_status(self):
+        scenario = demo_scenario()
+        session = PlanningSession(scenario, mode="live")
+        before = session.view()
+        vehicle = before["plan"]["plans"][0]["outboundVehicleId"]
+        point = normalize_event({
+            "asset_id": vehicle, "timestamp": iso_timestamp(scenario["now"] + 1),
+            "speed_kmh": 0, "ignition_on": True, "fuel_level_pct": 2,
+            "gps": {"latitude": 11.9, "longitude": 75.5, "accuracy_m": 4},
+        })
+        self.assertTrue(session.observe(point, {"trusted": True, "accepted": True}))
+        current = session.view()
+        self.assertGreater(current["revision"], before["revision"])
+        self.assertNotEqual(current["plan"]["plans"][0]["outboundVehicleId"], vehicle)
+        self.assertEqual(current["telemetry"][vehicle]["status"], "idling")
+        self.assertEqual(current["telemetry"][vehicle]["fuelPercent"], 2)
+
+    def test_road_projection_uses_verified_coordinates_and_refuses_ambiguous_fixes(self):
+        matcher = RoadPositionMatcher()
+        original = {"latitude": 11.0, "longitude": 75.0001, "accuracyM": 7}
+        first = {"id": "first", "estimateSource": "openrouteservice_hgv", "coordinates": [[10.99, 75.0], [11.01, 75.0]]}
+        synthetic = {**first, "id": "synthetic", "estimateSource": "simulation_model"}
+        self.assertIsNone(matcher.match(original, [synthetic]))
+        matched = matcher.match(original, [first])
+        self.assertEqual(matched["longitude"], 75.0)
+        self.assertEqual(original["longitude"], 75.0001)
+        self.assertIsNone(matcher.match({**original, "accuracyM": 100}, [first]))
+        parallel = {**first, "id": "parallel", "coordinates": [[10.99, 75.0002], [11.01, 75.0002]]}
+        self.assertIsNone(matcher.match(original, [first, parallel]))
+
+    def test_geography_editor_keeps_rules_on_restart_and_requires_dispatch_access(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.json"
+            token = "fixture-only-geography-token"
+            rules = {"zones": [{"id": "gate", "name": "Gate", "latitude": 12.0, "longitude": 75.8, "radiusM": 100}],
+                     "routes": [{"id": "link", "points": [[12.0, 75.8], [12.1, 75.9]], "corridorM": 150}]}
+            with running_server(geography_path=path, dispatch_token=token) as port:
+                self.assertEqual(request(port, "POST", "/api/geography", json.dumps(rules))[0], 401)
+                self.assertEqual(request(port, "POST", "/api/geography", json.dumps(rules), token)[0], 201)
+                self.assertEqual(request(port, "POST", "/api/geography", json.dumps(rules), token)[0], 400)
+            with running_server(geography_path=path) as port:
+                status, body = request(port, "GET", "/api/intelligence")
+                self.assertEqual(status, 200)
+                result = json.loads(body)["geofences"]
+                self.assertEqual(result["zones"][0]["id"], "gate")
+                self.assertEqual(result["routes"][0]["corridorM"], 150)
+
     def test_dynamic_replan_and_durable_lock(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "optimization.json"

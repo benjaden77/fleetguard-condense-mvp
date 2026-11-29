@@ -46,31 +46,31 @@ def _error(status, message):
 
 def _request_body(handler, timeout):
     if handler.headers.get_content_type() != "application/json":
-        return None, _error(415, "请使用 application/json")
+        return None, _error(415, "Use application/json.")
     lengths = handler.headers.get_all("Content-Length", [])
     if handler.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
-        return None, _error(400, "请提供有效的 Content-Length")
+        return None, _error(400, "Provide a valid Content-Length header.")
     if not re.fullmatch(r"[0-9]+", lengths[0]):
-        return None, _error(400, "请提供有效的 Content-Length")
+        return None, _error(400, "Provide a valid Content-Length header.")
     digits = lengths[0].lstrip("0")
     if len(digits) > 5:
-        return None, _error(413, "派单请求最多允许 16 KiB")
+        return None, _error(413, "The request body exceeds the 16 KiB limit.")
     size = int(digits) if digits else 0
     if size > MAX_DISPATCH_JSON_BYTES:
-        return None, _error(413, "派单请求最多允许 16 KiB")
+        return None, _error(413, "The request body exceeds the 16 KiB limit.")
     if size == 0:
-        return None, _error(400, "请求内容须为有效 UTF-8 JSON")
+        return None, _error(400, "Send valid UTF-8 JSON.")
 
     previous_timeout = handler.connection.gettimeout()
     try:
         handler.connection.settimeout(timeout)
         body = handler.rfile.read(size)
     except TimeoutError:
-        return None, _error(408, "派单请求读取超时")
+        return None, _error(408, "The request timed out while reading the body.")
     finally:
         handler.connection.settimeout(previous_timeout)
     if len(body) != size:
-        return None, _error(400, "派单请求正文不完整")
+        return None, _error(400, "The request body is incomplete.")
     return body, None
 
 
@@ -78,21 +78,21 @@ def forward_dispatch(handler, base, target, *, timeout):
     """Forward a whitelisted path and only the caller's optional Authorization."""
     if target.scheme or target.netloc or target.query or target.fragment:
         handler.close_connection = True
-        return _error(400, "派单请求路径无效")
+        return _error(400, "The request path is invalid.")
     if not (
         (handler.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH})
         or (handler.command == "POST" and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS))
     ):
-        return _error(405, "不支持此派单请求")
+        return _error(405, "This dispatch or planning request is unsupported.")
 
     authorizations = handler.headers.get_all("Authorization", [])
     if len(authorizations) > 1:
-        return _error(400, "派单授权标头无效")
+        return _error(400, "The Authorization header is invalid.")
     headers = {"Accept": "application/json"}
     if authorizations:
         authorization = authorizations[0]
         if len(authorization) > 1024 or any(not " " <= char <= "~" for char in authorization):
-            return _error(400, "派单授权标头无效")
+            return _error(400, "The Authorization header is invalid.")
         headers["Authorization"] = authorization
 
     body = None
@@ -111,17 +111,17 @@ def forward_dispatch(handler, base, target, *, timeout):
             response = error
         with response:
             if 300 <= response.code < 400:
-                return _error(502, "派单服务返回了重定向")
+                return _error(502, "The upstream service returned a redirect.")
             invalid_status = response.code if response.code >= 400 else 502
             if response.headers.get_content_type() != "application/json":
-                return _error(invalid_status, "派单服务返回了无效响应")
+                return _error(invalid_status, "The upstream service returned an invalid response.")
             content = response.read()
             try:
                 data = json.loads(content)
             except (ValueError, RecursionError):
-                return _error(invalid_status, "派单服务返回了无效响应")
+                return _error(invalid_status, "The upstream service returned an invalid response.")
             if not isinstance(data, dict):
-                return _error(invalid_status, "派单服务返回了无效响应")
+                return _error(invalid_status, "The upstream service returned an invalid response.")
             return response.code, content
     except (HTTPException, OSError, ValueError):
-        return _error(502, "派单服务暂时不可用")
+        return _error(502, "The upstream service is temporarily unavailable.")

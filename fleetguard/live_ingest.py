@@ -48,13 +48,13 @@ class LiveIngest:
     def receive(self, payload):
         records = payload if isinstance(payload, list) else [payload]
         if not 1 <= len(records) <= MAX_BATCH_EVENTS:
-            return 400, {"error": f"每次请求须包含 1 至 {MAX_BATCH_EVENTS} 条遥测"}
+            return 400, {"error": f"A request must contain 1 to {MAX_BATCH_EVENTS} telemetry records."}
 
         events = []
         for index, record in enumerate(records):
             event = normalize_event(record)
             if event is None:
-                return 400, {"error": "遥测字段无效", "invalidIndex": index}
+                return 400, {"error": "The telemetry record contains invalid fields.", "invalidIndex": index}
             events.append(event)
 
         content = "".join(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n" for event in events).encode("utf-8")

@@ -27,10 +27,14 @@ ASSETS = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
 
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/optimization-v31.css": ("optimization-v31.css", "text/css; charset=utf-8"),
+    "/fleet-monitor.css": ("fleet-monitor.css", "text/css; charset=utf-8"),
 
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 
     "/intelligence.js": ("intelligence.js", "text/javascript; charset=utf-8"),
+    "/fleet-monitor.js": ("fleet-monitor.js", "text/javascript; charset=utf-8"),
+    "/geography.js": ("geography.js", "text/javascript; charset=utf-8"),
 
     "/dispatch.js": ("dispatch.js", "text/javascript; charset=utf-8"),
 
@@ -51,10 +55,11 @@ ASSETS = {
     ),
 }
 DISPATCH_TASKS = "/api/dispatch/tasks"
+GEOGRAPHY = "/api/geography"
 DISPATCH_ALERT = re.compile(r"/api/dispatch/alerts/([A-Za-z0-9_-]{1,64})")
 _DEMO_ZONES = [
-    {"id": "demo-depot", "name": "示範倉庫", "category": "stop", "latitude": 11.889, "longitude": 75.745, "radiusM": 400},
-    {"id": "demo-yard", "name": "示範轉運站", "category": "stop", "latitude": 11.899, "longitude": 75.754, "radiusM": 380},
+    {"id": "demo-depot", "name": "Demo Depot", "category": "stop", "latitude": 11.889, "longitude": 75.745, "radiusM": 400},
+    {"id": "demo-yard", "name": "Demo Transfer Yard", "category": "stop", "latitude": 11.899, "longitude": 75.754, "radiusM": 380},
 ]
 
 TRACK_ROUTE = re.compile(r"/api/vehicles/([^/]+)/track")
@@ -101,7 +106,7 @@ class FleetHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f"FleetGuard request failed: {type(error).__name__}", flush=True)
             self.close_connection = True
-            self.send_json(503, {"error": "车队数据暂时不可用，请检查日志目录和服务状态"})
+            self.send_json(503, {"error": "Fleet data is temporarily unavailable. Check the log directory and service status."})
 
     def do_GET(self):
         self.safe_request(self.get_route)
@@ -118,48 +123,70 @@ class FleetHandler(BaseHTTPRequestHandler):
 
         if url.path == DISPATCH_READ_PATH:
             if url.query:
-                raise RequestError(400, "調度查詢不接受參數")
+                raise RequestError(400, "The dispatch endpoint accepts no query parameters.")
             return self.send_dispatch()
 
         if url.path == "/api/intelligence":
             return self.send_json(200, self.server.intelligence_response())
 
+        if url.path == GEOGRAPHY:
+            enabled = self.server.geography_enabled
+            token = self.server.dispatch_auth
+            return self.send_json(200, {"enabled": enabled, "canWrite": enabled and self.authorized_panel(token),
+                                        "requiresToken": enabled and token is not None})
+
         if track_route := TRACK_ROUTE.fullmatch(url.path):
             return self.send_track(track_route.group(1), url.query)
 
         if url.path == "/api/telemetry" and self.server.ingest:
-            return self.send_json(405, {"error": "仅支持 POST 请求"}, Allow="POST")
+            return self.send_json(405, {"error": "Use a POST request."}, Allow="POST")
 
         if asset := ASSETS.get(url.path):
             filename, content_type = asset
             return self.send_data(200, (PUBLIC / filename).read_bytes(), content_type, "no-cache", {})
 
-        return self.send_json(404, {"error": "找不到页面"})
+        return self.send_json(404, {"error": "Page not found."})
 
     def send_track(self, encoded_id, query):
         if re.search(r"%(?![a-f0-9]{2})", encoded_id, re.IGNORECASE):
-            raise RequestError(400, "车辆编号格式无效")
+            raise RequestError(400, "The vehicle ID is invalid.")
         try:
             vehicle_id = unquote(encoded_id, errors="strict")
         except UnicodeDecodeError:
-            raise RequestError(400, "车辆编号格式无效") from None
+            raise RequestError(400, "The vehicle ID is invalid.") from None
 
         params = parse_qs(query, keep_blank_values=True)
         try:
             start = parse_timestamp(params["start"][0]) if "start" in params else -float("inf")
             end = parse_timestamp(params["end"][0]) if "end" in params else float("inf")
         except ValueError:
-            raise RequestError(400, "请提供有效且依序排列的 ISO 8601 起止时间") from None
+            raise RequestError(400, "Provide valid ISO 8601 timestamps, with the start at or before the end.") from None
         if start > end:
-            raise RequestError(400, "请提供有效且依序排列的 ISO 8601 起止时间")
+            raise RequestError(400, "Provide valid ISO 8601 timestamps, with the start at or before the end.")
 
-        points = self.server.track_response(vehicle_id, params.get("trusted") == ["1"])
+        trusted = params.get("trusted") == ["1"]
+        points = self.server.track_response(vehicle_id, trusted)
         if points is None:
-            return self.send_json(404, {"error": "未找到车辆"})
+            return self.send_json(404, {"error": "Vehicle not found."})
         in_range = [public_point(point) for point in points if start <= parse_timestamp(point["timestamp"]) <= end]
+        if trusted and self.server.planning:
+            for point in in_range:
+                if position := self.server.planning.match_road_position(point):
+                    point["roadPosition"] = position
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
     def post_route(self, url):
+        if url.path == GEOGRAPHY:
+            if not self.server.geography_enabled:
+                raise RequestError(404, "Geography editing is unavailable.")
+            if not self.authorized_panel(self.server.dispatch_auth):
+                raise RequestError(401, "A valid dispatch token or local connection is required.")
+            payload = self.read_json(MAX_DISPATCH_JSON_BYTES)
+            try:
+                changes = self.server.add_geography(payload)
+            except ValueError as error:
+                raise RequestError(400, str(error)) from None
+            return self.send_json(201, changes)
         if url.path == OPTIMIZATION_EVENTS:
             return self.post_optimization()
         if url.path == "/api/optimization/result":
@@ -167,16 +194,16 @@ class FleetHandler(BaseHTTPRequestHandler):
         alert_route = DISPATCH_ALERT.fullmatch(url.path)
         if url.path == DISPATCH_TASKS or alert_route:
             if url.query:
-                raise RequestError(400, "調度操作不接受查詢參數")
+                raise RequestError(400, "Dispatch operations accept no query parameters.")
             return self.post_dispatch(alert_route.group(1) if alert_route else None)
         if url.path != "/api/telemetry":
             self.close_connection = True
-            return self.send_json(405, {"error": "仅支持 GET 请求"}, Allow="GET")
+            return self.send_json(405, {"error": "Use a GET request."}, Allow="GET")
         ingest = self.server.ingest
         if not ingest:
-            raise RequestError(404, "实时接入未开启")
+            raise RequestError(404, "Live telemetry ingestion is disabled.")
         if not ingest.authorized(self.headers.get("Authorization", "")):
-            raise RequestError(401, "实时接入凭据无效")
+            raise RequestError(401, "The telemetry ingestion token is invalid.")
         payload = self.read_json()
         status, result = ingest.receive(payload)
         return self.send_json(status, result)
@@ -203,9 +230,9 @@ class FleetHandler(BaseHTTPRequestHandler):
 
     def post_dispatch(self, alert_id):
         if self.server.dispatch is None:
-            raise RequestError(404, "調度功能尚未啟用")
+            raise RequestError(404, "Dispatch is disabled.")
         if not self.authorized_panel(self.server.dispatch_auth):
-            raise RequestError(401, "調度憑證無效或請求來源不受信任")
+            raise RequestError(401, "The dispatch token or request origin is invalid.")
         payload = self.read_json(MAX_DISPATCH_JSON_BYTES)
         if alert_id is not None:
             alert = self.server.dispatch_operation(payload, alert_id=alert_id)
@@ -227,48 +254,48 @@ class FleetHandler(BaseHTTPRequestHandler):
     def post_optimization(self):
         planner = self.server.planning
         if planner is None or isinstance(planner, RemotePlanning):
-            raise RequestError(405, "此连接仅显示优化结果")
+            raise RequestError(405, "This connection provides read-only optimization results.")
         if not self.authorized_panel(self.server.planning_auth):
-            raise RequestError(401, "规划访问凭证无效或请求来源不受信任")
+            raise RequestError(401, "The planning token or request origin is invalid.")
         return self.send_json(200, planner.apply(self.read_json(MAX_DISPATCH_JSON_BYTES)))
 
     def accept_optimization_result(self):
         planner = self.server.planning
         if not isinstance(planner, RemotePlanning) or self.server.ingest is None:
-            raise RequestError(404, "优化结果接入未启用")
+            raise RequestError(404, "Optimization result ingestion is disabled.")
         if not self.server.ingest.authorized(self.headers.get("Authorization", "")):
-            raise RequestError(401, "优化结果接入凭证无效")
+            raise RequestError(401, "The optimization result ingestion token is invalid.")
         planner.accept(self.read_json(1024 * 1024))
         return self.send_json(202, {"accepted": True})
 
     def read_json(self, maximum=MAX_REQUEST_BYTES):
         if self.headers.get_content_type() != "application/json":
-            raise RequestError(415, "请使用 application/json")
+            raise RequestError(415, "Use application/json.")
         raw = self.read_body(maximum)
         try:
             return json.loads(raw.decode("utf-8-sig"))
         except (ValueError, RecursionError):
-            raise RequestError(400, "请求内容须为有效 UTF-8 JSON") from None
+            raise RequestError(400, "Send valid UTF-8 JSON.") from None
 
     def read_body(self, maximum=MAX_REQUEST_BYTES):
         transfer_encoding = self.headers.get("Transfer-Encoding", "").lower().strip()
         content_length = self.headers.get("Content-Length")
         if transfer_encoding:
             if transfer_encoding != "chunked" or content_length is not None:
-                raise RequestError(400, "不支持此请求编码")
+                raise RequestError(400, "This request encoding is unsupported.")
             return self.read_chunked_body(maximum)
 
         try:
             length = int(content_length or "")
         except ValueError:
-            raise RequestError(411, "请提供有效的 Content-Length") from None
+            raise RequestError(411, "Provide a valid Content-Length header.") from None
         if length < 0:
-            raise RequestError(411, "请提供有效的 Content-Length")
+            raise RequestError(411, "Provide a valid Content-Length header.")
         if length > maximum:
-            raise RequestError(413, f"请求体不能超过 {maximum // 1024} KiB")
+            raise RequestError(413, f"The request body exceeds the {maximum // 1024} KiB limit.")
         data = self.rfile.read(length)
         if len(data) != length:
-            raise RequestError(400, "请求体不完整")
+            raise RequestError(400, "The request body is incomplete.")
         return data
 
     def read_chunked_body(self, maximum):
@@ -277,7 +304,7 @@ class FleetHandler(BaseHTTPRequestHandler):
             size_line = self.rfile.readline(1025)
             size_text = size_line.split(b";", 1)[0].strip()
             if not size_line.endswith(b"\r\n") or not re.fullmatch(rb"[0-9a-fA-F]{1,8}", size_text):
-                raise RequestError(400, "无效的分块请求体")
+                raise RequestError(400, "The chunked request body is invalid.")
             size = int(size_text, 16)
             if size == 0:
                 for _ in range(32):
@@ -286,12 +313,12 @@ class FleetHandler(BaseHTTPRequestHandler):
                         return body
                     if not trailer.endswith(b"\r\n"):
                         break
-                raise RequestError(400, "无效的分块请求尾部")
+                raise RequestError(400, "The chunked request trailer is invalid.")
             if len(body) + size > maximum:
-                raise RequestError(413, f"请求体不能超过 {maximum // 1024} KiB")
+                raise RequestError(413, f"The request body exceeds the {maximum // 1024} KiB limit.")
             chunk = self.rfile.read(size + 2)
             if len(chunk) != size + 2 or not chunk.endswith(b"\r\n"):
-                raise RequestError(400, "请求体不完整")
+                raise RequestError(400, "The request body is incomplete.")
             body.extend(chunk[:-2])
 
 
@@ -301,7 +328,7 @@ _READ_DISPATCH = object()
 class FleetServer(ThreadingHTTPServer):
     def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000,
                  ingest_token=None, rule_config=None, dispatch_path=None, dispatch_token=None,
-                 planning=None, planning_token=None):
+                 planning=None, planning_token=None, geography_path=None):
         if dispatch_token is not None and not valid_token(dispatch_token):
             raise ValueError("FLEET_DISPATCH_TOKEN must contain at least 24 visible ASCII characters")
         if planning_token is not None and not valid_token(planning_token):
@@ -314,7 +341,10 @@ class FleetServer(ThreadingHTTPServer):
         options = intelligence_options(rule_config, offline_seconds=stale_ms / 1000)
         if mode == "demo" and rule_config is None and dispatch_path is not None:
             options["zones"] = _DEMO_ZONES
-        self.intelligence = DashboardIntelligence(options, collect_dispatch=dispatch_path is not None, planning=planning)
+        self.geography_enabled = mode == "demo" or bool(geography_path)
+        self.intelligence = DashboardIntelligence(
+            options, collect_dispatch=dispatch_path is not None, planning=planning, geography_path=geography_path,
+        )
         self.ingest = LiveIngest(log_dir, ingest_token) if mode == "live" else None
         self.source = DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms)
         self.dispatch = None
@@ -348,6 +378,11 @@ class FleetServer(ThreadingHTTPServer):
     def intelligence_response(self):
         with self._telemetry_lock:
             return self.intelligence.snapshot(self.source.snapshot(), time.time())
+
+    def add_geography(self, payload):
+        with self._telemetry_lock:
+            self.intelligence.snapshot(self.source.snapshot(), time.time())
+            return self.intelligence.add_geography(payload)
 
     def track_response(self, vehicle_id, trusted):
         with self._telemetry_lock:
@@ -452,6 +487,7 @@ def main():
         dispatch_token=dispatch_token if enabled else None,
         planning=planning_from_env(default_mode="demo" if mode == "demo" else "off"),
         planning_token=os.environ.get("FLEET_OPTIMIZATION_TOKEN") or None,
+        geography_path=os.environ.get("FLEET_GEOGRAPHY_PATH") or None,
     ) as app:
         print(f"FleetGuard ({mode}): http://127.0.0.1:{app.server_port}", flush=True)
         if mode != "demo":

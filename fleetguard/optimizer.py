@@ -154,6 +154,7 @@ class _Search:
         self.vehicles = _indexed(scenario.get("vehicles"), "vehicles", 40)
         self.hubs = _indexed(scenario.get("hubs"), "hubs", 10)
         self.docks = {}
+        self.dock_rules = {}
         self.routes = {}
         self.pairs = defaultdict(list)
         self.reasons = set()
@@ -200,7 +201,18 @@ class _Search:
                 hub[release] = _timestamp(hub[release], f"hub.{release}") if hub.get(release) is not None else self.now
             for dock_id, dock in _indexed(hub.get("docks"), "docks", 32, allow_empty=True).items():
                 if dock.get("available", True) is True:
-                    self.docks[hub_id, dock_id] = _timestamp(dock.get("availableAt", self.now), "dock.availableAt")
+                    key = (hub_id, dock_id)
+                    role = dock.get("role", "both")
+                    if role not in ("load", "unload", "both"):
+                        raise OptimizationError("Dock role must be load, unload, or both")
+                    self.docks[key] = _timestamp(dock.get("availableAt", self.now), "dock.availableAt")
+                    self.dock_rules[key] = (role, _number(
+                        dock.get("handlingMinutes"), "dock.handlingMinutes", minimum=_EPS, optional=True,
+                    ))
+
+    def _dock_duration(self, hub, dock, activity):
+        _, duration = self.dock_rules[hub, dock]
+        return 60 * (duration if duration is not None else self.hubs[hub][f"{activity}Minutes"])
 
     def _load_shipments(self):
         for shipment in self.shipments.values():
@@ -303,7 +315,7 @@ class _Search:
         duration = _duration(route) + 60 * shipment["inboundDelayMinutes"]
         arrive = max(self.now, depart + duration)
         hub_settings = self.hubs[hub]
-        unload_duration = 60 * hub_settings["unloadMinutes"]
+        unload_duration = self._dock_duration(hub, dock, "unload")
         unload = _dock_slot(
             calendars, (hub, dock), max(arrive, self.docks[hub, dock], hub_settings["unloadAvailableAt"]), unload_duration,
         )
@@ -351,7 +363,7 @@ class _Search:
             ready = max(ready, shipment["fixedDispatchAt"])
         travel = _duration(reposition)
         hub_settings = self.hubs[hub]
-        load_seconds = hub_settings["loadMinutes"] * 60
+        load_seconds = self._dock_duration(hub, load_dock, "load")
         load = _dock_slot(calendars, (hub, load_dock), max(
             ready + travel + buffer, inbound.ready, self.docks[hub, load_dock], hub_settings["loadAvailableAt"],
         ), load_seconds)
@@ -425,8 +437,12 @@ class _Search:
 
     def candidates(self, shipment, trucks, calendars):
         hub = shipment["hubId"]
-        docks = sorted(dock for hub_id, dock in self.docks if hub_id == hub)
-        if not docks:
+        load_docks = sorted(dock for hub_id, dock in self.docks
+                            if hub_id == hub and self.dock_rules[hub_id, dock][0] in ("load", "both"))
+        unload_docks = [None] if shipment["cargoReadyAt"] is not None else sorted(
+            dock for hub_id, dock in self.docks if hub_id == hub and self.dock_rules[hub_id, dock][0] in ("unload", "both")
+        )
+        if not load_docks or not unload_docks:
             self.reject(shipment, "no_docks")
             return
         outbound_routes = self.routes_for(shipment, hub, shipment["destinationId"])
@@ -438,7 +454,7 @@ class _Search:
         outbound_vehicles = (
             [shipment.get("outboundVehicleId") or inbound_vehicle] if self.strategy.endswith("_fixed") else sorted(trucks)
         )
-        for unload_dock in docks if shipment["cargoReadyAt"] is None else [None]:
+        for unload_dock in unload_docks:
             incoming_choices = [
                 choice for route in inbound_routes
                 if (choice := self.inbound(shipment, trucks[inbound_vehicle], route, hub, unload_dock, calendars)) is not None
@@ -457,7 +473,7 @@ class _Search:
                         continue
                     for reposition in self.routes_for(shipment, moved[truck_id].site, hub, empty=True):
                         for onward in outbound_routes:
-                            for load_dock in docks:
+                            for load_dock in load_docks:
                                 self.visit()
                                 option = self.plan(shipment, trucks, calendars, incoming, truck_id, reposition, onward, load_dock)
                                 if option is None:
@@ -512,7 +528,7 @@ class _Search:
             if use["endAt"] <= self.now:
                 continue
             key = (use["hubId"], use["dockId"])
-            if key not in self.docks:
+            if key not in self.docks or self.dock_rules[key][0] not in (use["activity"], "both"):
                 return self.reject(self.shipments[identifier], "locked_conflict")
             hub = self.hubs[key[0]]
             first_possible = max(self.docks[key], hub[f"{use['activity']}AvailableAt"])
