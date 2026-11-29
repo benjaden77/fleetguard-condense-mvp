@@ -2,6 +2,10 @@ const metersPerDegree = 111_320;
 const colors = { moving: '#237b52', idling: '#ad711d', parked: '#3d6094', unknown: '#68756e' };
 const svgNamespace = 'http://www.w3.org/2000/svg';
 
+function validLocation(point) {
+  return Number.isFinite(point?.latitude) && Number.isFinite(point?.longitude);
+}
+
 function longitudeDifference(longitude, origin) {
   const shifted = (longitude - origin + 180) % 360;
   return (shifted < 0 ? shifted + 360 : shifted) - 180;
@@ -29,12 +33,17 @@ function makeMarker(id, onSelect) {
   use.setAttribute('href', '#i-car');
   icon.append(use);
   dot.append(icon);
+  const heading = document.createElement('span');
+  heading.className = 'grid-marker-heading';
+  heading.textContent = '▲';
+  heading.setAttribute('aria-hidden', 'true');
+  dot.append(heading);
   const label = document.createElement('span');
   label.className = 'marker-label';
   label.textContent = id;
   marker.append(dot, label);
   marker.addEventListener('click', () => onSelect(id));
-  return { marker, label };
+  return { marker, label, heading };
 }
 
 export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empty, onSelect }) {
@@ -63,7 +72,7 @@ export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empt
   }
 
   function fit() {
-    const points = frame.trail.length ? frame.trail : frame.vehicles;
+    const points = (frame.trail.length ? frame.trail : frame.vehicles).filter(validLocation);
     if (!points.length || !size.width || !size.height) {
       hasFit = false;
       return;
@@ -94,7 +103,7 @@ export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empt
     if (!hasFit) return true;
     if (!autoFit || frame.trail.length) return false;
 
-    return frame.vehicles.some(vehicle => {
+    return frame.vehicles.filter(validLocation).some(vehicle => {
       const { x, y } = screen(vehicle);
       return x < 28 || x > size.width - 28 || y < 24 || y > size.height - 35;
     });
@@ -221,6 +230,7 @@ export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empt
     if (!frame.trail.length) {
       const showLabels = frame.vehicles.length <= 8;
       for (const vehicle of frame.vehicles) {
+        if (!validLocation(vehicle)) continue;
         const { x, y } = screen(vehicle);
         if (x < 0 || x > size.width || y < 0 || y > size.height) continue;
         const id = vehicle.vehicleId;
@@ -231,11 +241,13 @@ export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empt
           markers.append(element.marker);
           markerElements.set(id, element);
         }
-        const { marker, label } = markerElements.get(id);
+        const { marker, label, heading } = markerElements.get(id);
         marker.className = `marker ${colors[status] ? status : 'unknown'}${selected ? ' selected' : ''}`;
         marker.style.left = `${x}px`;
         marker.style.top = `${y}px`;
-        marker.setAttribute('aria-label', `选择车辆 ${id}`);
+        heading.hidden = vehicle.stale || vehicle.quality?.trusted === false || !Number.isFinite(vehicle.headingDeg);
+        if (!heading.hidden) heading.style.setProperty('--heading', `${vehicle.headingDeg}deg`);
+        marker.setAttribute('aria-label', `Select vehicle ${id}${heading.hidden ? '' : `, heading ${Math.round(vehicle.headingDeg)} degrees`}`);
         marker.setAttribute('aria-pressed', selected);
         label.hidden = !showLabels && !selected;
         visibleIds.add(id);
@@ -310,7 +322,7 @@ export function createGpsMap({ map, canvas, markers, scaleLine, scaleLabel, empt
       draw();
     },
     reveal(point) {
-      if (!point || !hasFit) return;
+      if (!validLocation(point) || !hasFit) return;
       const { x, y } = screen(point);
       if (x >= 28 && x <= size.width - 28 && y >= 24 && y <= size.height - 35) return;
       const position = project(point);

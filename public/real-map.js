@@ -32,6 +32,14 @@ function safeLabel(text) {
   return span;
 }
 
+function headingIcon(L, heading, color) {
+  const arrow = safeLabel('▲');
+  arrow.style.setProperty('--heading', `${heading}deg`);
+  arrow.style.setProperty('--vehicle-heading-color', color);
+  arrow.setAttribute('aria-hidden', 'true');
+  return L.divIcon({ html: arrow, className: 'fleet-heading-marker', iconSize: [24, 24], iconAnchor: [12, 12] });
+}
+
 function buildSegments(points, times, lastIndex) {
   const segments = [];
   let segment = [];
@@ -101,7 +109,7 @@ export function createRealMap(options) {
   const stage = document.createElement('div');
 
   stage.className = 'real-map-stage';
-  stage.setAttribute('aria-label', '真实地理地图');
+  stage.setAttribute('aria-label', 'Road map');
 
   function fallback(reason) {
     if (mode === 'grid' && engine) return;
@@ -312,6 +320,15 @@ export function createRealMap(options) {
           });
 
           marker.addTo(vehicleLayer);
+          const target = marker.getElement();
+          target?.setAttribute('tabindex', '0');
+          target?.setAttribute('role', 'button');
+          target?.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              onSelect?.(id);
+            }
+          });
 
           entry = {
             marker,
@@ -324,6 +341,25 @@ export function createRealMap(options) {
           entry.marker.setStyle(style);
           entry.marker.setRadius(style.radius);
         }
+
+        const heading = !vehicle.stale && vehicle.quality?.trusted !== false && Number.isFinite(vehicle.headingDeg)
+          ? vehicle.headingDeg : null;
+        entry.marker.getElement()?.setAttribute('aria-label',
+          `Select vehicle ${id}${heading === null ? '' : `, heading ${Math.round(heading)} degrees`}`);
+        if (heading === null && entry.arrow) {
+          vehicleLayer.removeLayer(entry.arrow);
+          entry.arrow = null;
+        }
+        if (heading !== null) {
+          if (!entry.arrow) {
+            entry.arrow = L.marker(latLng(vehicle), { icon: headingIcon(L, heading, color), interactive: false, keyboard: false }).addTo(vehicleLayer);
+          } else {
+            entry.arrow.setLatLng(latLng(vehicle));
+            if (entry.heading !== heading || entry.color !== color) entry.arrow.setIcon(headingIcon(L, heading, color));
+          }
+        }
+        entry.heading = heading;
+        entry.color = color;
 
         const showLabel = selected || showAllLabels;
 
@@ -354,6 +390,7 @@ export function createRealMap(options) {
       for (const [id, entry] of vehicleMarkers) {
         if (!visibleIds.has(id)) {
           vehicleLayer.removeLayer(entry.marker);
+          if (entry.arrow) vehicleLayer.removeLayer(entry.arrow);
           vehicleMarkers.delete(id);
         }
       }
@@ -402,7 +439,7 @@ export function createRealMap(options) {
             fillColor: '#16a34a',
             fillOpacity: 1
           })
-            .bindTooltip('起点')
+            .bindTooltip('Start')
             .addTo(historyLayer);
 
           L.circleMarker(latLng(last), {
@@ -412,7 +449,7 @@ export function createRealMap(options) {
             fillColor: '#dc2626',
             fillOpacity: 1
           })
-            .bindTooltip('终点')
+            .bindTooltip('End')
             .addTo(historyLayer);
         }
       }

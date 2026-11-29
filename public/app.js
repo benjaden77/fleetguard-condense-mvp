@@ -2,13 +2,14 @@ import { createRealMap } from './real-map.js';
 import { createOperationsView } from './intelligence.js';
 import { createDispatchView } from './dispatch.js';
 import { createOptimizationView } from './optimization.js';
+import { createFleetMonitor, englishLabel, reading } from './fleet-monitor.js';
 
 const find = id => document.getElementById(id);
 const statusLabels = {
-  moving: '行驶中',
-  idling: '怠速中',
-  parked: '已停车',
-  unknown: '未知'
+  moving: 'Moving',
+  idling: 'Idling',
+  parked: 'Parked',
+  unknown: 'Unknown'
 };
 const ui = {
   sourceDot: find('source-dot'),
@@ -48,6 +49,7 @@ const ui = {
   trackPosition: find('track-position'),
   pointTime: find('point-time'),
   pointDetail: find('point-detail'),
+  replay: find('replay-inspector'),
   playbackSpeed: find('playback-speed')
 };
 const statCards = [...document.querySelectorAll('.stat-card')];
@@ -65,6 +67,7 @@ const state = {
   position: 0,
   timer: null,
   playbackClock: null,
+  preferRoadPosition: false,
   trackRequest: null,
   pollTimer: null
 };
@@ -80,21 +83,27 @@ const map = createRealMap({
   onModeChange: mode => {
     if (!state.track) {
       ui.mapSubtitle.textContent = mode === 'real'
-        ? 'OpenStreetMap · 实时 GPS 定位'
-        : '离线 GPS 坐标网格';
+        ? 'OpenStreetMap · live GPS'
+        : 'Offline GPS grid';
     }
   }
 });
-const timeFormatter = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hour12: false });
-const dateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
-const operations = createOperationsView(iso => displayTime(iso, true));
+const timeFormatter = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium', hour12: false });
+const dateFormatter = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
+const operations = createOperationsView(iso => displayTime(iso, true), selectVehicle);
 const dispatch = createDispatchView({ locateVehicle: locateDispatchVehicle });
 const optimization = createOptimizationView();
-ui.historyDescription.textContent = `时间范围可留空。时间按当前设备时区（${Intl.DateTimeFormat().resolvedOptions().timeZone}）显示。`;
+const monitor = createFleetMonitor({ inspector: find('vehicle-inspector'), trends: find('fleet-trends'), onSelect: selectVehicle });
+const roadToggle = createNode('button', 'button neutral', 'Use matched road positions');
+roadToggle.type = 'button';
+roadToggle.hidden = true;
+roadToggle.setAttribute('aria-pressed', 'false');
+ui.liveBadge.after(roadToggle);
+ui.historyDescription.textContent = `Times use device time zone (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Leave the range blank for all available samples.`;
 
 function displayTime(iso, showDate = false) {
   const date = new Date(iso);
-  if (!iso || Number.isNaN(date.getTime())) return '时间未知';
+  if (!iso || Number.isNaN(date.getTime())) return 'Time unavailable';
   return (showDate ? dateFormatter : timeFormatter).format(date);
 }
 
@@ -115,20 +124,20 @@ function vehicleStatus(vehicle) {
 }
 
 function statusText(vehicle) {
-  return vehicleIsStale(vehicle) ? '待更新' : statusLabels[vehicle.status] ?? '未知';
+  return vehicleIsStale(vehicle) ? 'Stale' : statusLabels[vehicle.status] ?? 'Unknown';
 }
 
 function lastVehicleStatus(vehicle) {
-  return vehicleIsStale(vehicle) ? `待更新（上次${statusLabels[vehicle.status] ?? '状态未知'}）` : statusText(vehicle);
+  return vehicleIsStale(vehicle) ? `Stale (last ${statusLabels[vehicle.status] ?? 'unknown'})` : statusText(vehicle);
 }
 
 function speedText(vehicle) {
-  return Number.isFinite(vehicle.speedKmh) ? `${vehicle.speedKmh.toFixed(1)} km/h` : '车速未知';
+  return Number.isFinite(vehicle.speedKmh) ? `${vehicle.speedKmh.toFixed(1)} km/h` : 'Speed unavailable';
 }
 
 function headingText(vehicle) {
   if (!Number.isFinite(vehicle.headingDeg)) return '';
-  const names = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
+  const names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
   return `${names[Math.round(vehicle.headingDeg / 45) % names.length]} ${Math.round(vehicle.headingDeg)}°`;
 }
 
@@ -137,7 +146,7 @@ function offlineText(vehicle) {
   const now = Date.parse(state.fleet?.serverTime) + (state.failed ? performance.now() - state.fleetReceivedAt : 0);
   const seconds = Math.floor((now - Date.parse(vehicle.timestamp)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return '';
-  return seconds >= 60 ? `已 ${Math.floor(seconds / 60)} 分钟未更新` : `已 ${seconds} 秒未更新`;
+  return seconds >= 60 ? `No report for ${Math.floor(seconds / 60)} min` : `No report for ${seconds} sec`;
 }
 
 function selectedVehicle() {
@@ -150,6 +159,15 @@ function filteredVehicles() {
     const text = `${vehicle.vehicleId} ${vehicle.vehicleName ?? ''}`.toLocaleLowerCase();
     return (state.filter === 'all' || vehicleStatus(vehicle) === state.filter) && text.includes(query);
   });
+}
+
+function roadReady(point) {
+  return Number.isFinite(point?.roadPosition?.latitude) && Number.isFinite(point?.roadPosition?.longitude);
+}
+
+function mapPoint(point) {
+  if (!state.preferRoadPosition || !roadReady(point)) return point;
+  return { ...point, latitude: point.roadPosition.latitude, longitude: point.roadPosition.longitude };
 }
 
 function createIcon(name) {
@@ -186,31 +204,31 @@ function renderSource() {
     ? Date.parse(fleet.serverTime) - Date.parse(fleet.lastReceivedAt)
     : 0;
   const quiet = hasArrivals && arrivalGap >= 60_000;
-  let sourceName = '连接数据源';
-  let sourceCaption = '等待车队数据';
+  let sourceName = 'Connecting to source';
+  let sourceCaption = 'Waiting for fleet data';
   let sourceStatus = ' loading';
   let badgeText = '';
   if (fleet) {
     sourceStatus = '';
-    sourceCaption = `${fleet.totalRecords} 条有效日志`;
-    sourceName = demo ? '模拟日志' : 'Condense 日志';
-    badgeText = demo ? '模拟演示' : '日志数据';
+    sourceCaption = `${fleet.totalRecords} valid samples`;
+    sourceName = demo ? 'Simulated telemetry' : 'Condense logs';
+    badgeText = demo ? 'Demo mode' : 'Recorded logs';
   }
   if (live) {
-    sourceName = hasArrivals ? '已接入实时数据' : 'Condense 实时接入';
-    sourceCaption = hasArrivals ? `本次接收 ${received} 条` : '等待本次实时上报';
-    if (quiet) sourceCaption += ` · 已间隔 ${Math.floor(arrivalGap / 60_000)} 分钟`;
+    sourceName = hasArrivals ? 'Live telemetry connected' : 'Live Condense telemetry';
+    sourceCaption = hasArrivals ? `${received} samples received` : 'Waiting for first live sample';
+    if (quiet) sourceCaption += ` · Quiet for ${Math.floor(arrivalGap / 60_000)} min`;
     sourceStatus = hasArrivals ? (quiet ? ' quiet' : '') : ' loading';
-    badgeText = hasArrivals ? '实时接入' : '等待实时数据';
+    badgeText = hasArrivals ? 'Live connection' : 'Awaiting live data';
   }
   ui.sourceDot.className = `connection-dot${state.failed ? ' error' : sourceStatus}`;
-  ui.sourceName.textContent = state.failed ? '暂时无法同步' : sourceName;
+  ui.sourceName.textContent = state.failed ? 'Sync interrupted' : sourceName;
   ui.sourceCaption.textContent = sourceCaption;
   ui.badge.hidden = !fleet;
   ui.badge.classList.toggle('demo', demo);
   ui.badge.classList.toggle('quiet', live && (!hasArrivals || quiet));
   ui.badge.textContent = badgeText;
-  ui.updatedAt.textContent = fleet ? `看板同步 ${displayRecentTime(fleet.serverTime, new Date())}` : '';
+  ui.updatedAt.textContent = fleet ? `Last synced ${displayRecentTime(fleet.serverTime, new Date())}` : '';
   ui.updatedAt.title = fleet ? displayTime(fleet.serverTime, true) : '';
   ui.lastArrival.hidden = !live;
   const latestSample = live && fleet.vehicles.reduce(
@@ -218,27 +236,27 @@ function renderSource() {
   );
   ui.lastSample.hidden = !live || !latestSample;
   if (live) {
-    ui.lastArrival.textContent = fleet.lastReceivedAt ? `最近接收 ${displayRecentTime(fleet.lastReceivedAt, fleet.serverTime)}` : '最近接收 · 等待上报';
-    ui.lastArrival.title = fleet.lastReceivedAt ? `服务端接收时间 ${displayTime(fleet.lastReceivedAt, true)}` : '';
+    ui.lastArrival.textContent = fleet.lastReceivedAt ? `Last received ${displayRecentTime(fleet.lastReceivedAt, fleet.serverTime)}` : 'Awaiting first report';
+    ui.lastArrival.title = fleet.lastReceivedAt ? `Received by server ${displayTime(fleet.lastReceivedAt, true)}` : '';
     if (latestSample) {
-      ui.lastSample.textContent = `最近 GPS 采样 ${displayRecentTime(latestSample, fleet.serverTime)}`;
-      ui.lastSample.title = `车端 GPS 采样时间 ${displayTime(latestSample, true)}`;
+      ui.lastSample.textContent = `Last GPS sample ${displayRecentTime(latestSample, fleet.serverTime)}`;
+      ui.lastSample.title = `Vehicle GPS sampled ${displayTime(latestSample, true)}`;
     }
   }
 
   if (state.failed) {
-    setNotice(ui.notice, fleet ? '暂时无法同步，当前显示上一次读取的车队数据。' : '暂时无法连接车队服务，请刷新重试。', true);
+    setNotice(ui.notice, fleet ? 'Sync interrupted. Showing the last readings.' : 'Fleet service unavailable. Use Refresh to retry.', true);
     return;
   }
   const quality = [];
-  if (fleet?.rejectedRecords) quality.push(`无效记录 ${fleet.rejectedRecords} 条`);
-  if (fleet?.duplicateRecords) quality.push(`重复记录 ${fleet.duplicateRecords} 条`);
-  if (fleet?.conflictingRecords) quality.push(`冲突记录 ${fleet.conflictingRecords} 条`);
-  if (fleet?.skippedFiles) quality.push(`跳过文件 ${fleet.skippedFiles} 个`);
+  if (fleet?.rejectedRecords) quality.push(`${fleet.rejectedRecords} invalid`);
+  if (fleet?.duplicateRecords) quality.push(`${fleet.duplicateRecords} duplicates`);
+  if (fleet?.conflictingRecords) quality.push(`${fleet.conflictingRecords} conflicts`);
+  if (fleet?.skippedFiles) quality.push(`${fleet.skippedFiles} skipped files`);
   if (live && !fleet.vehicles.length && !hasArrivals) {
-    setNotice(ui.notice, '实时接入已启动。请启动 Condense 工作流，将车队遥测发送到已配置的接入端点。收到首条有效 GPS 事件后，车辆会自动显示。');
+    setNotice(ui.notice, 'Waiting for the first valid GPS sample from the Condense stream.');
   } else {
-    setNotice(ui.notice, quality.length ? `${live ? '事件处理' : '日志处理'} · ${quality.join(' · ')}` : '');
+    setNotice(ui.notice, quality.length ? `${live ? 'Event processing' : 'Log processing'} · ${quality.join(' · ')}` : '');
   }
 }
 
@@ -260,7 +278,7 @@ function renderList(vehicles) {
   const previouslyFocused = ui.list.contains(document.activeElement) ? document.activeElement.dataset.vehicleId : '';
   const scroll = ui.list.scrollTop;
   const total = state.fleet?.vehicles.length ?? 0;
-  ui.count.textContent = state.fleet ? `显示 ${vehicles.length} / ${total} 辆` : state.failed ? '读取失败' : '正在读取车辆';
+  ui.count.textContent = state.fleet ? `${vehicles.length} of ${total} vehicles` : state.failed ? 'Unavailable' : 'Loading vehicles';
   const rows = document.createDocumentFragment();
   let focusTarget;
   for (const vehicle of vehicles) {
@@ -273,9 +291,9 @@ function renderList(vehicles) {
     const icon = createNode('span', 'vehicle-icon');
     icon.append(createIcon('car'));
     const main = createNode('span', 'vehicle-main');
-    const description = [vehicle.vehicleName, speedText(vehicle), headingText(vehicle), vehicle.quality?.trusted === false ? '定位存疑' : ''].filter(Boolean).join(' · ');
+    const description = [englishLabel(vehicle.vehicleName), speedText(vehicle), headingText(vehicle), vehicle.quality?.trusted === false ? 'GPS degraded' : ''].filter(Boolean).join(' · ');
     const subline = createNode('small', '', description);
-    subline.title = `${description} · GPS 采样 ${displayTime(vehicle.timestamp, true)}`;
+    subline.title = `${description} · GPS sample ${displayTime(vehicle.timestamp, true)}`;
     const label = createNode('strong', '', vehicle.vehicleId);
     label.title = vehicle.vehicleId;
     main.append(label, subline);
@@ -284,10 +302,10 @@ function renderList(vehicles) {
     if (previouslyFocused === vehicle.vehicleId) focusTarget = row;
   }
   if (!vehicles.length) {
-    let label = '加载中…';
-    if (state.failed) label = '暂无可用的车辆数据';
-    else if (total) label = '没有符合条件的车辆';
-    else if (state.fleet) label = state.fleet.mode === 'live' ? '等待车端上报' : '暂无车辆日志';
+    let label = 'Loading…';
+    if (state.failed) label = 'Vehicle data unavailable';
+    else if (total) label = 'No matching vehicles';
+    else if (state.fleet) label = state.fleet.mode === 'live' ? 'Waiting for reports' : 'No vehicle samples';
     rows.append(createNode('p', 'empty', label));
   }
   ui.list.replaceChildren(rows);
@@ -296,22 +314,22 @@ function renderList(vehicles) {
 
   const selected = selectedVehicle();
   const positionInfo = selected?.quality?.trusted === false
-    ? selected.positionTimestamp ? ` · 最近可信定位 ${displayTime(selected.positionTimestamp, true)}` : ' · 暂无可信定位'
+    ? selected.positionTimestamp ? ` · Last trusted position ${displayTime(selected.positionTimestamp, true)}` : ' · No trusted position'
     : '';
   ui.detail.textContent = selected
-    ? [lastVehicleStatus(selected), offlineText(selected), `GPS 采样 ${displayTime(selected.timestamp, true)}`].filter(Boolean).join(' · ') + positionInfo
-    : '选择车辆查看位置与轨迹';
+    ? [lastVehicleStatus(selected), offlineText(selected), `GPS sample ${displayTime(selected.timestamp, true)}`].filter(Boolean).join(' · ') + positionInfo
+    : 'Select a vehicle to inspect its position and route';
   ui.toTrack.hidden = !selected;
 }
 
 function updateHistoryOptions() {
   const vehicles = state.fleet?.vehicles ?? [];
-  const nextOptions = vehicles.map(vehicle => [vehicle.vehicleId, vehicle.vehicleName ?? '']);
+  const nextOptions = vehicles.map(vehicle => [vehicle.vehicleId, englishLabel(vehicle.vehicleName)]);
   const previous = ui.historyVehicle.value;
   const signature = JSON.stringify(nextOptions);
   if (ui.historyVehicle.dataset.options !== signature) {
     const options = nextOptions.map(([id, name]) => new Option(name ? `${id} · ${name}` : id, id));
-    ui.historyVehicle.replaceChildren(...(options.length ? options : [new Option('暂无车辆', '')]));
+    ui.historyVehicle.replaceChildren(...(options.length ? options : [new Option('No vehicles', '')]));
     ui.historyVehicle.dataset.options = signature;
   }
   if (vehicles.some(vehicle => vehicle.vehicleId === previous)) ui.historyVehicle.value = previous;
@@ -323,33 +341,38 @@ function updateHistoryOptions() {
 function renderMap(vehicles, refit) {
   const track = state.track;
   const vehicle = track ? track.points[state.position] : selectedVehicle();
+  const point = mapPoint(vehicle);
   ui.playback.hidden = !track;
   ui.goLive.hidden = !track;
   ui.liveBadge.hidden = Boolean(track);
   ui.mapSubtitle.textContent = track
-    ? `${track.vehicleId} · ${track.points.length} 个${track.trustedOnly ? '可信' : ''} GPS 采样点`
+    ? `${track.vehicleId} · ${track.points.length} ${track.trustedOnly ? 'trusted ' : ''}GPS samples`
   : map.mode === 'real'
-    ? 'OpenStreetMap · 实时 GPS 定位'
-    : '离线 GPS 坐标网格';
+    ? 'OpenStreetMap · live GPS'
+    : 'Offline GPS grid';
   ui.mapEmpty.textContent = state.fleet?.mode === 'live' && !state.fleet.vehicles.length && !state.failed
-    ? '等待车辆 GPS 事件'
-    : '暂无可用的 GPS 位置';
+    ? 'Waiting for GPS samples'
+    : 'No GPS positions available';
   const hasPosition = Number.isFinite(vehicle?.latitude) && Number.isFinite(vehicle?.longitude);
   ui.followVehicle.hidden = Boolean(track) || !hasPosition;
   ui.followVehicle.setAttribute('aria-pressed', state.following);
+  roadToggle.hidden = track ? !track.matched.length : !vehicles.some(roadReady);
+  roadToggle.setAttribute('aria-pressed', state.preferRoadPosition);
   ui.coordinates.hidden = !hasPosition;
   if (hasPosition) {
-    const accuracy = Number.isFinite(vehicle.accuracyM) ? ` · 精度约 ${Math.round(vehicle.accuracyM)} m` : '';
-    ui.coordinates.textContent = `${vehicle.latitude.toFixed(5)}°, ${vehicle.longitude.toFixed(5)}°${accuracy}`;
+    const accuracy = Number.isFinite(vehicle.accuracyM) ? ` · accuracy approx. ${Math.round(vehicle.accuracyM)} m` : '';
+    const provenance = point !== vehicle ? ` · matched road position${Number.isFinite(vehicle.roadPosition.distanceM) ? ` · offset ${reading(vehicle.roadPosition.distanceM, 'm')}` : ''}` : '';
+    ui.coordinates.textContent = `${point.latitude.toFixed(5)}°, ${point.longitude.toFixed(5)}°${accuracy}${provenance}`;
   }
+  const positions = state.preferRoadPosition ? vehicles.map(mapPoint) : vehicles;
   map.setFrame({
-    vehicles: state.failed ? vehicles.map(vehicle => ({ ...vehicle, stale: vehicleIsStale(vehicle) })) : vehicles,
-    trail: track?.points ?? [],
+    vehicles: state.failed ? positions.map(vehicle => ({ ...vehicle, stale: vehicleIsStale(vehicle) })) : positions,
+    trail: track ? state.preferRoadPosition ? track.alignedPoints : track.points : [],
     times: track?.times ?? [],
     position: state.position,
     selectedId: state.selectedId
   }, refit);
-  if (state.following && !track && hasPosition) map.reveal(vehicle);
+  if (state.following && !track && hasPosition) map.reveal(point);
 }
 
 function renderFleetView(refit = false) {
@@ -358,6 +381,7 @@ function renderFleetView(refit = false) {
   renderList(vehicles);
   updateHistoryOptions();
   renderMap(vehicles, refit);
+  monitor.update(state.fleet, state.selectedId, state.failed);
 }
 
 async function requestJson(url, signal) {
@@ -389,7 +413,7 @@ async function refreshFleet() {
     state.fleetReceivedAt = performance.now();
     state.failed = false;
     if (!selectedVehicle()) {
-      state.selectedId = '';
+      state.selectedId = state.fleet?.vehicles?.[0]?.vehicleId ?? '';
       state.following = false;
     }
   } catch {
@@ -412,8 +436,8 @@ function stopPlayback() {
   state.timer = null;
   state.playbackClock = null;
   ui.play.replaceChildren(createIcon('play'));
-  ui.play.setAttribute('aria-label', '播放历史轨迹');
-  ui.play.title = '播放';
+  ui.play.setAttribute('aria-label', 'Play historical route');
+  ui.play.title = 'Play';
 }
 
 function exitHistory() {
@@ -426,13 +450,14 @@ function exitHistory() {
 }
 
 function selectVehicle(id) {
+  if (!state.fleet?.vehicles.some(vehicle => vehicle.vehicleId === id)) return;
   const hadTrack = Boolean(state.track);
   exitHistory();
   if (state.selectedId !== id) state.following = false;
   state.selectedId = id;
   ui.historyVehicle.value = id;
   renderFleetView(hadTrack);
-  map.reveal(selectedVehicle());
+  map.reveal(mapPoint(selectedVehicle()));
 }
 
 function locateDispatchVehicle(id) {
@@ -441,7 +466,7 @@ function locateDispatchVehicle(id) {
   selectVehicle(id);
   if (location.hash !== '#overview') {
     history.pushState(null, '', '#overview');
-    highlightNavigation();
+    highlightNavigation(false);
   }
   ui.mapPanel.scrollIntoView({ block: 'start' });
   find('fit-map').focus({ preventScroll: true });
@@ -450,12 +475,69 @@ function locateDispatchVehicle(id) {
 function showPosition(position) {
   state.position = position;
   const point = state.track.points[position];
-  ui.trackPosition.value = position;
+  ui.trackPosition.value = (state.track.times[position] - state.track.times[0]) / 1000;
   const timestamp = displayTime(point.timestamp, true);
   ui.trackPosition.setAttribute('aria-valuetext', timestamp);
   ui.pointTime.textContent = timestamp;
   ui.pointDetail.textContent = `${position + 1} / ${state.track.points.length} · ${speedText(point)} · ${statusText(point)}`;
+  if (ui.replay) {
+    const readings = ui.replay.querySelector('.replay-readings');
+    readings.replaceChildren(...[
+      `Speed ${reading(point.speedKmh, 'km/h')}`, `Fuel ${reading(point.fuelLevelPct, '%')}`,
+      `Flow ${reading(point.fuelConsumptionLph, 'L/h')}`, `Status ${statusText(point)}`
+    ].map(value => createNode('span', '', value)));
+    for (const button of ui.replay.querySelectorAll('button[data-sample]')) {
+      button.setAttribute('aria-current', Number(button.dataset.sample) === position ? 'true' : 'false');
+    }
+  }
   renderMap(filteredVehicles(), false);
+}
+
+function nearestSample(times, target) {
+  let left = 0;
+  let right = times.length - 1;
+  while (left < right) {
+    const middle = Math.floor((left + right) / 2);
+    if (times[middle] < target) left = middle + 1;
+    else right = middle;
+  }
+  return left > 0 && target - times[left - 1] <= times[left] - target ? left - 1 : left;
+}
+
+function replayEvents(track, events) {
+  if (!ui.replay) return;
+  const readings = createNode('div', 'replay-readings');
+  const list = createNode('div', 'replay-events');
+  list.setAttribute('aria-label', 'Replay event markers');
+  const markers = new Map();
+  const labels = { harsh_braking: 'Harsh braking', harsh_acceleration: 'Harsh acceleration',
+    prolonged_idle: 'Prolonged idle', gps_quality: 'GPS quality anomaly', unexpected_stop: 'Unexpected stop',
+    route_deviation: 'Route deviation', overspeed: 'Speeding' };
+  const first = track.times[0];
+  const last = track.times.at(-1);
+  for (const event of events ?? []) {
+    const stamp = Date.parse(event.timestamp);
+    if (event.vehicleId !== track.vehicleId || event.phase === 'resolved' || !labels[event.type] || stamp < first || stamp > last) continue;
+    const index = nearestSample(track.times, stamp);
+    markers.set(`${index}:${event.type}`, [index, labels[event.type]]);
+  }
+  for (const [index, point] of track.points.entries()) {
+    const previous = track.points[index - 1];
+    if (point.status === 'idling' && previous?.status !== 'idling') markers.set(`${index}:idle`, [index, 'Idling']);
+  }
+  const sorted = [...markers.values()].sort((a, b) => a[0] - b[0]);
+  for (const [index, label] of sorted) {
+    const button = createNode('button', '', `${label} · ${displayTime(track.points[index].timestamp)}`);
+    button.type = 'button';
+    button.dataset.sample = index;
+    button.addEventListener('click', () => {
+      stopPlayback();
+      showPosition(index);
+    });
+    list.append(button);
+  }
+  if (!sorted.length) list.append(createNode('span', 'fleet-monitor-note', 'No marked events in this track.'));
+  ui.replay.replaceChildren(readings, list);
 }
 
 function playbackTick() {
@@ -480,8 +562,8 @@ function togglePlayback() {
   state.playbackClock = { timestamp: state.track.times[state.position], wallTime: performance.now() };
   state.timer = setInterval(playbackTick, 60);
   ui.play.replaceChildren(createIcon('pause'));
-  ui.play.setAttribute('aria-label', '暂停历史轨迹');
-  ui.play.title = '暂停';
+  ui.play.setAttribute('aria-label', 'Pause historical route');
+  ui.play.title = 'Pause';
 }
 
 async function loadTrack(event) {
@@ -495,13 +577,13 @@ async function loadTrack(event) {
     if (!input.value) continue;
     const date = new Date(input.value);
     if (Number.isNaN(date.getTime())) {
-      setNotice(ui.trackNotice, '请输入有效的时间。', true);
+      setNotice(ui.trackNotice, 'Enter a valid date and time.', true);
       return;
     }
     params.set(name, date.toISOString());
   }
   if (params.has('start') && params.has('end') && params.get('start') > params.get('end')) {
-    setNotice(ui.trackNotice, '结束时间不能早于开始时间。', true);
+    setNotice(ui.trackNotice, 'End time must follow start time.', true);
     return;
   }
   const hadTrack = Boolean(state.track);
@@ -510,29 +592,41 @@ async function loadTrack(event) {
   const controller = new AbortController();
   state.trackRequest = controller;
   state.selectedId = id;
-  setNotice(ui.trackNotice, '正在读取轨迹…');
+  setNotice(ui.trackNotice, 'Loading route…');
   renderFleetView(hadTrack);
   try {
     const query = params.size ? `?${params}` : '';
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     const result = await requestJson(`./api/vehicles/${encodeURIComponent(id)}/track${query}`, signal);
     if (controller.signal.aborted) return;
-    if (!result.points.length) {
-      setNotice(ui.trackNotice, trustedOnly ? '此时间范围内没有可信 GPS 采样点。' : '此时间范围内没有 GPS 采样点。');
+    const usable = (result.points ?? []).map(point => [point, Date.parse(point.timestamp)])
+      .filter(([point, stamp]) => Number.isFinite(stamp) && Number.isFinite(point.latitude) && Number.isFinite(point.longitude))
+      .sort((a, b) => a[1] - b[1])
+      .filter(([, stamp], index, rows) => index === 0 || stamp !== rows[index - 1][1]);
+    if (!usable.length) {
+      setNotice(ui.trackNotice, trustedOnly ? 'No trusted GPS samples in this time range.' : 'No GPS samples in this time range.');
       return;
     }
-    state.track = { ...result, trustedOnly, times: result.points.map(point => Date.parse(point.timestamp)) };
-    ui.trackPosition.max = result.points.length - 1;
-    ui.trackPosition.disabled = result.points.length < 2;
-    ui.play.disabled = result.points.length < 2;
-    ui.restart.disabled = result.points.length < 2;
+    const points = usable.map(([point]) => point);
+    const times = usable.map(([, stamp]) => stamp);
+    state.track = {
+      ...result, points, trustedOnly, times, matched: points.filter(roadReady),
+      alignedPoints: points.map(point => roadReady(point)
+        ? { ...point, latitude: point.roadPosition.latitude, longitude: point.roadPosition.longitude } : point)
+    };
+    ui.trackPosition.step = 'any';
+    ui.trackPosition.max = (times.at(-1) - times[0]) / 1000;
+    ui.trackPosition.disabled = points.length < 2;
+    ui.play.disabled = points.length < 2;
+    ui.restart.disabled = points.length < 2;
     setNotice(ui.trackNotice, '');
+    replayEvents(state.track, state.intelligence?.events);
     renderMap(filteredVehicles(), true);
     showPosition(0);
     ui.mapPanel.scrollIntoView({ block: 'start' });
     (ui.play.disabled ? ui.goLive : ui.play).focus({ preventScroll: true });
   } catch {
-    if (!controller.signal.aborted) setNotice(ui.trackNotice, '暂时无法读取此车辆的轨迹，请重试。', true);
+    if (!controller.signal.aborted) setNotice(ui.trackNotice, 'Could not load the vehicle route. Try again.', true);
   } finally {
     if (state.trackRequest === controller) {
       state.trackRequest = null;
@@ -541,15 +635,49 @@ async function loadTrack(event) {
   }
 }
 
-function highlightNavigation() {
+function highlightNavigation(scroll = true) {
   const active = ['#history', '#operations', '#dispatch', '#overview'].includes(location.hash) ? location.hash : '#optimization';
   const planning = active === '#optimization';
+  const overview = active === '#overview';
+  const replay = active === '#history';
+  const primary = document.querySelector('.primary-grid');
+  const pageHeader = document.querySelector('.page-header');
   find('optimization').hidden = !planning;
   find('overview').hidden = planning;
+  const visible = {
+    '#dispatch': active === '#dispatch',
+    '#operations': active === '#operations',
+    '#history': replay,
+    '#vehicle-inspector': overview,
+    '.stats': overview,
+    '.primary-grid': overview || replay,
+    '.fleet-panel': overview
+  };
+  for (const [selector, show] of Object.entries(visible)) document.querySelector(selector).hidden = !show;
+  primary.classList.toggle('replay-map-layout', replay);
+  if (replay && ui.history.nextElementSibling !== primary) primary.before(ui.history);
+  const pages = {
+    '#overview': ['Fleet overview', 'Inspect reported vehicle positions and current telemetry.'],
+    '#dispatch': ['Dispatch', 'Manage freight assignments and exceptions.'],
+    '#operations': ['Operations', 'Review telemetry trends, GPS quality, alerts and operating time.'],
+    '#history': ['Replay', 'Replay a recorded route and inspect telemetry along the timeline.']
+  };
+  if (pages[active]) {
+    const [title, description] = pages[active];
+    pageHeader.querySelector('h1').textContent = title;
+    pageHeader.querySelector('p').textContent = description;
+  }
+  if (overview && (state.track || state.trackRequest)) {
+    exitHistory();
+    renderFleetView(true);
+  } else if (!replay && state.timer !== null) {
+    stopPlayback();
+  }
   optimization.setVisible(planning);
-  if (!planning) {
+  monitor.setVisible(active === '#operations' ? 'operations' : active === '#overview' ? 'overview' : '');
+  if (!planning && scroll) {
     requestAnimationFrame(() => {
-      if (active === location.hash) document.querySelector(active)?.scrollIntoView({ block: 'start' });
+      if (active === location.hash) find('overview').scrollIntoView({ block: 'start' });
     });
   }
   for (const link of document.querySelectorAll('.nav-link')) {
@@ -575,7 +703,20 @@ for (const card of statCards) {
 }
 find('zoom-in').addEventListener('click', () => map.zoom(1.4));
 find('zoom-out').addEventListener('click', () => map.zoom(1 / 1.4));
-find('fit-map').addEventListener('click', () => map.fit());
+find('fit-map').addEventListener('click', () => {
+  if (state.track) {
+    map.fit();
+    return;
+  }
+  state.following = false;
+  state.filter = 'all';
+  ui.search.value = '';
+  renderFleetView(true);
+});
+roadToggle.addEventListener('click', () => {
+  state.preferRoadPosition = !state.preferRoadPosition;
+  renderMap(filteredVehicles(), false);
+});
 ui.followVehicle.addEventListener('click', () => {
   state.following = !state.following;
   renderMap(filteredVehicles(), false);
@@ -595,9 +736,12 @@ ui.restart.addEventListener('click', () => {
   showPosition(0);
 });
 ui.trackPosition.addEventListener('input', () => {
+  if (!state.track) return;
   stopPlayback();
-  showPosition(Number(ui.trackPosition.value));
+  const target = state.track.times[0] + Number(ui.trackPosition.value) * 1000;
+  showPosition(nearestSample(state.track.times, target));
 });
+document.addEventListener('fleetguard:geography-changed', refreshFleet);
 window.addEventListener('hashchange', highlightNavigation);
 highlightNavigation();
 renderFleetView();

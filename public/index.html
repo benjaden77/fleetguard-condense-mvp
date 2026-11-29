@@ -1,15 +1,18 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#182922">
-  <meta name="description" content="聯運調度、路線比較、轉運資源安排與即時車隊追蹤。">
-  <title>FleetGuard · 聯運調度</title>
+  <meta name="description" content="Plan intermodal routes and transfer resources while monitoring live fleet telemetry.">
+  <title>FleetGuard | Fleet Control Center</title>
   <link rel="stylesheet" href="./vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./optimization-v31.css">
+  <link rel="stylesheet" href="./fleet-monitor.css">
   <script src="./vendor/leaflet/leaflet.js"></script>
   <script src="./app.js" type="module"></script>
+  <script src="./geography.js" type="module"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="icon-library" aria-hidden="true">
@@ -30,136 +33,167 @@
     <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 5v5h5"/><path d="M4 10a8 8 0 1 1 1 7"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-dispatch" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-12 5 2 2 4-4"/></symbol>
+    <symbol id="i-fuel" viewBox="0 0 24 24"><path d="M4 21V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v16M3 21h13M4 10h11m0 2h2a2 2 0 0 1 2 2v3a1 1 0 0 0 2 0V8l-3-3"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19L12 4Zm0 6v4m0 2.5v.5"/></symbol>
+    <symbol id="i-risk" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 2.6 7.8 7 10 4.4-2.2 7-5.4 7-10V6l-7-3Zm0 5v6m0 2v.5"/></symbol>
   </svg>
 
   <aside class="sidebar">
-    <a class="brand" href="./" aria-label="FleetGuard 首頁">
+    <a class="brand" href="./" aria-label="FleetGuard home">
       <span class="brand-mark"><svg class="icon"><use href="#i-logo"></use></svg></span>
-      <span><strong>FleetGuard</strong><small>车队运营工作台</small></span>
+      <span><strong>FleetGuard</strong><small>Fleet control center</small></span>
     </a>
-    <nav class="sidebar-nav" aria-label="页面导航">
-      <a class="nav-link active" href="#optimization" aria-current="location" lang="zh-Hant">
-        <svg class="icon"><use href="#i-dispatch"></use></svg><span>聯運規劃</span>
+    <nav class="sidebar-nav" aria-label="Workspace navigation">
+      <a class="nav-link active" href="#optimization" aria-current="location">
+        <svg class="icon"><use href="#i-route"></use></svg><span>Optimization</span>
       </a>
       <a class="nav-link" href="#overview">
-        <svg class="icon"><use href="#i-grid"></use></svg><span>车队总览</span>
+        <svg class="icon"><use href="#i-grid"></use></svg><span>Fleet overview</span>
       </a>
-      <a class="nav-link" href="#dispatch" lang="zh-Hant">
-        <svg class="icon"><use href="#i-dispatch"></use></svg><span>調度任務</span>
+      <a class="nav-link" href="#dispatch">
+        <svg class="icon"><use href="#i-dispatch"></use></svg><span>Dispatch</span>
       </a>
       <a class="nav-link" href="#operations">
-        <svg class="icon"><use href="#i-layers"></use></svg><span>运营监控</span>
+        <svg class="icon"><use href="#i-layers"></use></svg><span>Operations</span>
       </a>
       <a class="nav-link" href="#history">
-        <svg class="icon"><use href="#i-route"></use></svg><span>轨迹回放</span>
+        <svg class="icon"><use href="#i-route"></use></svg><span>Replay</span>
       </a>
     </nav>
     <div class="sidebar-bottom">
       <span id="source-dot" class="connection-dot loading"></span>
-      <span><strong id="source-name">连接数据源</strong><small id="source-caption">正在读取车辆日志</small></span>
+      <span><strong id="source-name">Connecting</strong><small id="source-caption">Waiting for telemetry</small></span>
     </div>
   </aside>
 
   <main class="workspace">
-    <div class="planning-dashboard" id="optimization" lang="zh-Hant">
+    <div class="planning-dashboard" id="optimization">
       <header class="planning-header">
         <div>
-          <h1>聯運調度規劃</h1>
-          <p id="planning-status" role="status">正在讀取規劃資料</p>
+          <h1>Intermodal optimization</h1>
+          <p id="planning-status" role="status">Loading optimization data</p>
           <p id="planning-clock" hidden></p>
+          <p id="planning-revision" hidden></p>
+          <p id="planning-live-state" hidden></p>
         </div>
         <div class="planning-header-actions">
           <span id="planning-mode" class="mode-badge" hidden></span>
-          <button type="button" id="planning-refresh" class="button neutral"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>重新整理</button>
-          <button type="button" id="planning-clear-token" class="button neutral" hidden>清除權杖</button>
-          <button type="button" id="planning-order-start" class="button primary" hidden>新增訂單</button>
+          <button type="button" id="planning-refresh" class="button neutral"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>Refresh</button>
+          <button type="button" id="planning-clear-token" class="button neutral" hidden>Lock workspace</button>
+          <button type="button" id="planning-site-start" class="button neutral" hidden>New site</button>
+          <button type="button" id="planning-order-start" class="button primary" hidden>New order</button>
         </div>
       </header>
       <form class="panel planning-auth" id="planning-auth" hidden>
-        <label>規劃存取權杖<input id="planning-token" type="password" required autocomplete="off" spellcheck="false"></label>
-        <button type="submit" class="button primary">驗證權限</button>
-        <p>權杖保留於目前頁面。</p>
+        <label>Planning access token<input id="planning-token" type="password" required autocomplete="off" spellcheck="false"></label>
+        <button type="submit" class="button primary">Unlock</button>
+        <p>Access persists for this page. Lock the workspace to clear the token.</p>
       </form>
       <div id="planning-content" hidden>
         <div class="planning-summary">
-          <div><p id="planning-recommendation-label">建議採用</p><h2 id="planning-recommendation"></h2><p id="planning-reason"></p></div>
-          <dl id="planning-metrics" class="planning-metrics" aria-label="建議方案指標"></dl>
+          <div><p id="planning-recommendation-label">Recommended strategy</p><h2 id="planning-recommendation"></h2><p id="planning-reason"></p></div>
+          <dl id="planning-metrics" class="planning-metrics" aria-label="Recommended plan metrics"></dl>
         </div>
         <div class="planning-grid">
           <section class="panel planning-map-card" aria-labelledby="planning-map-title">
             <header class="panel-header">
-              <div><h2 id="planning-map-title">兩段式路線</h2><p id="planning-road-source"></p></div>
+              <div><h2 id="planning-map-title">Route network</h2><p id="planning-road-source"></p></div>
               <div class="planning-map-controls">
-                <label class="operations-filter">圖層<select id="planning-map-mode"><option value="routes">候選路線</option><option value="fuel">道路油耗</option></select></label>
-                <button type="button" id="planning-map-fit" class="button neutral">顯示全程</button>
+                <label class="operations-filter">Layer<select id="planning-map-mode"><option value="routes">Route candidates</option><option value="fuel">Road fuel</option></select></label>
+                <label class="operations-filter">Compare<select id="planning-compare-mode"><option value="none">One plan</option></select></label>
+                <button type="button" id="planning-map-fit" class="button neutral">Fit routes</button>
               </div>
             </header>
-            <div id="planning-map" class="planning-map" role="region" aria-label="訂單候選路線地圖"></div>
+            <div id="planning-map-grid" class="planning-map-grid">
+              <section class="planning-map-cell" aria-label="Current plan">
+                <div id="planning-map" class="planning-map" role="region" aria-label="Order route map"></div>
+                <p id="planning-map-status" role="status" hidden></p>
+              </section>
+              <section id="planning-reference-panel" class="planning-map-cell" aria-label="Reference plan" hidden>
+                <div class="planning-map-reference-heading">
+                  <strong id="planning-reference-title">Reference plan</strong>
+                  <button id="planning-reference-fit" class="button neutral" type="button">Fit reference</button>
+                </div>
+                <div id="planning-reference-map" class="planning-map" role="region" aria-label="Reference route map"></div>
+                <p id="planning-reference-status" role="status" hidden></p>
+              </section>
+            </div>
             <div class="planning-map-footer">
               <div id="planning-fuel-legend" class="planning-fuel-legend" hidden></div>
               <div id="planning-map-legend" class="planning-map-legend"></div>
-              <p id="planning-map-status" role="status" hidden></p>
+              <div id="planning-map-delta" class="planning-map-delta" hidden></div>
+              <div id="planning-route-detail" class="planning-route-detail" aria-live="polite"></div>
             </div>
           </section>
           <section class="panel planning-timeline-card" aria-labelledby="planning-timeline-title">
             <header class="panel-header">
-              <div><h2 id="planning-timeline-title">訂單與轉運時程</h2><p id="planning-shipment-path"></p></div>
+              <div><h2 id="planning-timeline-title">Transfer schedule</h2><p id="planning-shipment-path"></p></div>
               <div class="planning-timeline-filters">
-                <label class="operations-filter">策略<select id="planning-strategy" aria-label="檢視策略"></select></label>
-                <label class="operations-filter">訂單<select id="planning-shipment" aria-label="檢視訂單"></select></label>
+                <label class="operations-filter">Strategy<select id="planning-strategy" aria-label="View strategy"></select></label>
+                <label class="operations-filter">Order<select id="planning-shipment" aria-label="View order"></select></label>
               </div>
             </header>
             <div id="planning-order-summary" class="planning-order-summary"></div>
-            <ol id="planning-timeline" class="planning-timeline"></ol>
+            <div id="planning-gantt" class="planning-gantt"></div>
+            <details class="planning-schedule-details">
+              <summary>Schedule events</summary>
+              <ol id="planning-timeline" class="planning-timeline"></ol>
+            </details>
             <p id="planning-timeline-empty" class="planning-card-note" hidden></p>
           </section>
         </div>
         <section class="panel planning-comparison" aria-labelledby="planning-comparison-title">
-          <header class="panel-header"><div><h2 id="planning-comparison-title">策略比較</h2><p>同一批訂單、車輛與月台的規劃結果。</p></div></header>
+          <header class="panel-header">
+            <div><h2 id="planning-comparison-title">Strategy comparison</h2><p>Compare plans for the same orders, vehicles, and docks.</p></div>
+            <label class="operations-filter">Metric<select id="planning-metric-select"></select></label>
+          </header>
+          <div id="planning-bars" class="planning-bars"></div>
           <div id="planning-strategies" class="planning-table-wrap"></div>
           <p id="planning-diagnostics" class="planning-card-note" hidden></p>
         </section>
         <div class="planning-grid planning-bottom">
           <section class="panel planning-resources" aria-labelledby="planning-resources-title">
-            <header class="panel-header"><div><h2 id="planning-resources-title">車輛與轉運資源</h2><p id="planning-resource-count"></p></div></header>
+            <header class="panel-header"><div><h2 id="planning-resources-title">Vehicles and transfer resources</h2><p id="planning-resource-count"></p></div></header>
             <div id="planning-resources" class="planning-resource-list"></div>
           </section>
           <section class="panel planning-updates" aria-labelledby="planning-updates-title">
             <header class="panel-header">
-              <div><h2 id="planning-updates-title">規劃變更</h2><p id="planning-last-event"></p></div>
+              <div><h2 id="planning-updates-title">Plan changes</h2><p id="planning-last-event"></p></div>
             </header>
             <div class="planning-update-content">
               <form id="planning-event" class="planning-event-form" hidden>
-                <label>更新類型<select name="type" required></select></label>
+                <label>Event type<select name="type" required></select></label>
                 <div id="planning-event-fields" class="planning-fields"></div>
-                <button type="submit" id="planning-event-submit" class="button primary">送出更新</button>
+                <button type="submit" id="planning-event-submit" class="button primary">Apply event</button>
               </form>
               <p id="planning-event-feedback" class="dispatch-feedback" role="status" hidden></p>
               <div id="planning-changes"></div>
               <ol id="planning-event-history" class="planning-event-history"></ol>
-              <p id="planning-event-empty" class="planning-card-note" hidden>尚無規劃變更。</p>
+              <p id="planning-event-empty" class="planning-card-note" hidden>No changes recorded.</p>
             </div>
           </section>
         </div>
         <dialog id="planning-order" class="planning-dialog" aria-labelledby="planning-order-title">
           <div class="planning-dialog-heading">
-            <h2 id="planning-order-title">新增聯運訂單</h2>
-            <button class="button neutral" id="planning-order-cancel" type="button">關閉</button>
+            <h2 id="planning-order-title">New intermodal order</h2>
+            <button class="button neutral" id="planning-order-cancel" type="button">Close</button>
           </div>
           <form id="planning-order-form">
             <div class="planning-fields">
-              <label>訂單編號<input name="id" maxlength="100" pattern="[A-Za-z0-9_.:\-]+" title="使用英文字母、數字或 . _ : -" required></label>
-              <label>貨物重量（kg）<input name="cargoKg" type="number" min="1" max="50000" step="any" required></label>
-              <label>起運地 A<select name="originId" required></select></label>
-              <label>原訂首程車輛<select name="inboundVehicleId" required></select></label>
-              <label>轉運站 B<select name="hubId" required></select></label>
-              <label>目的地 C<select name="destinationId" required></select></label>
-              <label>可起運時間<input name="releaseAt" type="datetime-local" required></label>
-              <label>最晚到達<input name="deadlineAt" type="datetime-local" required></label>
+              <label>Order ID<input name="id" maxlength="100" pattern="[A-Za-z0-9_.:\-]+" title="Use letters, numbers, or . _ : -" required></label>
+              <label>Cargo weight (kg)<input name="cargoKg" type="number" min="1" max="50000" step="any" required></label>
+              <label>Origin<select name="originId" required></select></label>
+              <label>Inbound vehicle<select name="inboundVehicleId" required></select></label>
+              <label>Transfer hub<select name="hubId" required></select></label>
+              <label>Destination<select name="destinationId" required></select></label>
+              <label>Release time<input name="releaseAt" type="datetime-local" required></label>
+              <label>Latest arrival<input name="deadlineAt" type="datetime-local" required></label>
+              <label>Priority<input name="priority" type="number" min="1" max="10" value="1" required></label>
+              <label class="history-trust"><input name="requiresTransfer" type="checkbox">Require a different outbound vehicle</label>
             </div>
             <p class="planning-card-note" id="planning-order-timezone"></p>
             <p id="planning-order-feedback" class="dispatch-feedback" role="status" hidden></p>
-            <button id="planning-order-submit" type="submit" class="button primary">建立並重新規劃</button>
+            <button id="planning-order-submit" type="submit" class="button primary">Create order and replan</button>
           </form>
         </dialog>
       </div>
@@ -167,8 +201,8 @@
     <div id="overview" class="legacy-dashboard" hidden>
     <header class="page-header">
       <div>
-        <h1>车队总览</h1>
-        <p>查看车辆位置、运行状态与历史轨迹。</p>
+        <h1>Fleet overview</h1>
+        <p>Monitor vehicle locations, operating state, and trusted tracks.</p>
       </div>
       <div class="header-actions">
         <span id="mode-badge" class="mode-badge" hidden></span>
@@ -177,154 +211,156 @@
           <span id="last-arrival" class="updated-at" hidden></span>
           <span id="last-sample" class="updated-at" hidden></span>
         </div>
-        <button class="button neutral" id="refresh" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新</button>
+        <button class="button neutral" id="refresh" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>Refresh</button>
       </div>
     </header>
 
     <div class="notice" id="notice" role="status" hidden></div>
 
-    <section class="stats" aria-label="车队状态统计">
+    <section class="stats" aria-label="Fleet status totals">
       <button type="button" class="stat-card" data-filter="all" aria-pressed="true">
         <span class="stat-icon total"><svg class="icon"><use href="#i-car"></use></svg></span>
-        <span class="stat-text"><span>车辆总数</span><strong id="stat-all">—</strong></span>
+        <span class="stat-text"><span>Total vehicles</span><strong id="stat-all">—</strong></span>
       </button>
       <button type="button" class="stat-card" data-filter="moving" aria-pressed="false">
         <span class="stat-icon moving"><svg class="icon"><use href="#i-move"></use></svg></span>
-        <span class="stat-text"><span>行驶中</span><strong id="stat-moving">—</strong></span>
+        <span class="stat-text"><span>Moving</span><strong id="stat-moving">—</strong></span>
       </button>
       <button type="button" class="stat-card" data-filter="idling" aria-pressed="false">
         <span class="stat-icon idling"><svg class="icon"><use href="#i-pause"></use></svg></span>
-        <span class="stat-text"><span>怠速中</span><strong id="stat-idling">—</strong></span>
+        <span class="stat-text"><span>Idling</span><strong id="stat-idling">—</strong></span>
       </button>
       <button type="button" class="stat-card" data-filter="parked" aria-pressed="false">
         <span class="stat-icon parked"><svg class="icon"><use href="#i-stop"></use></svg></span>
-        <span class="stat-text"><span>已停车</span><strong id="stat-parked">—</strong></span>
+        <span class="stat-text"><span>Parked</span><strong id="stat-parked">—</strong></span>
       </button>
       <button type="button" class="stat-card" data-filter="unknown" aria-pressed="false">
         <span class="stat-icon unknown"><svg class="icon"><use href="#i-clock"></use></svg></span>
-        <span class="stat-text"><span>待更新或未知</span><strong id="stat-unknown">—</strong></span>
+        <span class="stat-text"><span>Stale or unknown</span><strong id="stat-unknown">—</strong></span>
       </button>
     </section>
 
     <div class="primary-grid">
       <section class="panel map-panel" aria-labelledby="map-title">
         <header class="panel-header">
-          <div><h2 id="map-title">车辆位置</h2><p id="map-subtitle">GPS 坐标视图</p></div>
+          <div><h2 id="map-title">Vehicle map</h2><p id="map-subtitle">GPS coordinates</p></div>
           <div class="map-header-actions">
-            <span class="panel-tag" id="map-mode"><svg class="icon"><use href="#i-layers"></use></svg>实时定位</span>
-            <button type="button" class="button neutral" id="follow-vehicle" aria-pressed="false" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>跟随车辆</button>
-            <button type="button" class="button neutral" id="go-live" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>返回实时定位</button>
+            <span class="panel-tag" id="map-mode"><svg class="icon"><use href="#i-layers"></use></svg>Live locations</span>
+            <button type="button" class="button neutral" id="follow-vehicle" aria-pressed="false" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>Follow selected vehicle</button>
+            <button type="button" class="button neutral" id="go-live" hidden><svg class="icon"><use href="#i-crosshair"></use></svg>Return to live map</button>
           </div>
         </header>
         <div id="map" class="map">
-          <canvas id="map-canvas" aria-label="GPS 坐标网格" role="img"></canvas>
-          <div id="markers" class="markers" aria-label="地图上的车辆"></div>
+          <canvas id="map-canvas" aria-label="GPS coordinate grid" role="img"></canvas>
+          <div id="markers" class="markers" aria-label="Vehicles on the map"></div>
           <div class="map-north" aria-hidden="true">N<span></span></div>
-          <div class="map-tools" aria-label="地图视图控制">
-            <button type="button" id="zoom-in" aria-label="放大地图" title="放大地图">+</button>
-            <button type="button" id="zoom-out" aria-label="缩小地图" title="缩小地图">−</button>
-            <button type="button" id="fit-map" aria-label="显示全部位置" title="显示全部位置"><svg class="icon"><use href="#i-crosshair"></use></svg></button>
+          <div class="map-tools" aria-label="Map controls">
+            <button type="button" id="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+            <button type="button" id="zoom-out" aria-label="Zoom out" title="Zoom out">−</button>
+            <button type="button" id="fit-map" aria-label="Show full fleet" title="Show full fleet"><svg class="icon"><use href="#i-crosshair"></use></svg></button>
           </div>
-          <div class="map-empty" id="map-empty" hidden>暂无可用的 GPS 位置</div>
+          <div class="map-empty" id="map-empty" hidden>No GPS positions available</div>
           <div class="map-scale" aria-hidden="true"><span id="scale-line"></span><small id="scale-label"></small></div>
         </div>
         <footer class="map-footer">
           <div class="map-legend" id="map-legend">
-            <span><i class="legend-dot moving"></i>行驶</span><span><i class="legend-dot idling"></i>怠速</span><span><i class="legend-dot parked"></i>停车</span><span><i class="legend-dot unknown"></i>待更新或未知</span>
+            <span><i class="legend-dot moving"></i>Moving</span><span><i class="legend-dot idling"></i>Idling</span><span><i class="legend-dot parked"></i>Parked</span><span><i class="legend-dot unknown"></i>Stale or unknown</span>
           </div>
           <div class="map-coordinates" id="map-coordinates" hidden></div>
         </footer>
         <div id="playback" class="playback" hidden>
           <div class="playback-controls">
-            <button type="button" class="button primary play-button" id="play" aria-label="播放历史轨迹" title="播放"><svg class="icon"><use href="#i-play"></use></svg></button>
-            <button type="button" class="button neutral play-button" id="restart" aria-label="从头回放" title="从头回放"><svg class="icon"><use href="#i-reset"></use></svg></button>
+            <button type="button" class="button primary play-button" id="play" aria-label="Play track" title="Play"><svg class="icon"><use href="#i-play"></use></svg></button>
+            <button type="button" class="button neutral play-button" id="restart" aria-label="Restart replay" title="Restart replay"><svg class="icon"><use href="#i-reset"></use></svg></button>
           </div>
-          <label class="timeline"><span><strong id="point-time"></strong><span id="point-detail"></span></span><input type="range" id="track-position" min="0" value="0" aria-label="回放位置"></label>
-          <label class="speed-control"><span>速度</span><select id="playback-speed" aria-label="回放速度"><option value="1">1×</option><option value="30" selected>30×</option><option value="60">60×</option><option value="120">120×</option></select></label>
+          <label class="timeline"><span><strong id="point-time"></strong><span id="point-detail"></span></span><input type="range" id="track-position" min="0" value="0" aria-label="Replay position"></label>
+          <label class="speed-control"><span>Speed</span><select id="playback-speed" aria-label="Replay speed"><option value="1">1×</option><option value="30" selected>30×</option><option value="60">60×</option><option value="120">120×</option></select></label>
+          <div id="replay-inspector" class="replay-inspector"></div>
         </div>
       </section>
       <section class="panel fleet-panel" aria-labelledby="fleet-title">
         <header class="panel-header">
-          <div><h2 id="fleet-title">车辆列表</h2><p id="vehicle-count">正在读取车辆</p></div>
+          <div><h2 id="fleet-title">Vehicles</h2><p id="vehicle-count">Loading vehicles</p></div>
           <span class="fleet-header-icon"><svg class="icon"><use href="#i-car"></use></svg></span>
         </header>
         <div class="fleet-search">
           <svg class="icon"><use href="#i-search"></use></svg>
-          <input type="search" id="search" placeholder="搜索车辆 ID" aria-label="搜索车辆 ID">
+          <input type="search" id="search" placeholder="Search vehicle ID" aria-label="Search vehicle ID">
         </div>
-        <div class="vehicles" id="vehicle-list" aria-label="车辆"></div>
+        <div class="vehicles" id="vehicle-list" aria-label="Vehicles"></div>
         <div class="fleet-footer">
           <svg class="icon"><use href="#i-pin"></use></svg>
-          <span id="vehicle-detail">选择车辆查看位置与轨迹</span>
-          <a href="#history" id="to-track" aria-label="查看所选车辆历史轨迹" hidden><svg class="icon"><use href="#i-chevron"></use></svg></a>
+          <span id="vehicle-detail">Select a vehicle for details and tracks</span>
+          <a href="#history" id="to-track" aria-label="Replay the selected vehicle" hidden><svg class="icon"><use href="#i-chevron"></use></svg></a>
         </div>
       </section>
     </div>
+    <section id="vehicle-inspector" class="panel vehicle-inspector" aria-label="Selected vehicle"></section>
 
-    <section class="panel dispatch-panel" id="dispatch" aria-labelledby="dispatch-title" lang="zh-Hant">
+    <section class="panel dispatch-panel" id="dispatch" aria-labelledby="dispatch-title">
       <header class="panel-header">
         <div>
-          <h2 id="dispatch-title">調度任務與告警</h2>
-          <p id="dispatch-status" role="status">正在讀取調度資料</p>
+          <h2 id="dispatch-title">Dispatch tasks and alerts</h2>
+          <p id="dispatch-status" role="status">Loading dispatch data</p>
           <p id="dispatch-freshness" class="dispatch-freshness" hidden></p>
         </div>
         <span class="fleet-header-icon" aria-hidden="true"><svg class="icon"><use href="#i-dispatch"></use></svg></span>
       </header>
       <div class="dispatch-content" id="dispatch-content" hidden>
-        <dl id="dispatch-metrics" class="dispatch-metrics" aria-label="調度影響統計"></dl>
+        <dl id="dispatch-metrics" class="dispatch-metrics" aria-label="Dispatch metrics"></dl>
         <form class="dispatch-auth" id="dispatch-auth" hidden>
-          <label>調度存取權杖<input type="password" id="dispatch-token" autocomplete="off" spellcheck="false" required></label>
-          <button type="submit" class="button primary">驗證權限</button>
-          <p class="dispatch-help">權杖只會保留在目前頁面。</p>
+          <label>Dispatch access token<input type="password" id="dispatch-token" autocomplete="off" spellcheck="false" required></label>
+          <button type="submit" class="button primary">Unlock</button>
+          <p class="dispatch-help">Access persists for this page. Lock the workspace to clear the token.</p>
         </form>
-        <button type="button" class="button neutral dispatch-lock" id="dispatch-clear-token" hidden>清除權杖</button>
+        <button type="button" class="button neutral dispatch-lock" id="dispatch-clear-token" hidden>Lock workspace</button>
         <div class="dispatch-columns" id="dispatch-columns">
           <div class="dispatch-column">
             <section class="dispatch-card" aria-labelledby="dispatch-create-title">
-              <h3 id="dispatch-create-title">建立任務</h3>
+              <h3 id="dispatch-create-title">Create task</h3>
               <form id="dispatch-create">
                 <div class="dispatch-fields">
-                  <label class="dispatch-wide">任務名稱<input name="title" maxlength="120" required></label>
-                  <label>車輛<select name="vehicleId" required></select></label>
-                  <label>目的地圍欄<select name="zoneId" required></select></label>
-                  <label class="dispatch-wide">前一站圍欄<select name="originZoneId"></select></label>
-                  <label>最早到達<input name="windowStart" type="datetime-local" required></label>
-                  <label>最晚到達<input name="windowEnd" type="datetime-local" required></label>
-                  <label class="dispatch-wide">最長停留時間（分鐘）<input name="maxDwellMinutes" type="number" min="1" max="1440" step="1" required></label>
+                  <label class="dispatch-wide">Task name<input name="title" maxlength="120" required></label>
+                  <label>Vehicle<select name="vehicleId" required></select></label>
+                  <label>Destination geofence<select name="zoneId" required></select></label>
+                  <label class="dispatch-wide">Origin geofence<select name="originZoneId"></select></label>
+                  <label>Earliest arrival<input name="windowStart" type="datetime-local" required></label>
+                  <label>Latest arrival<input name="windowEnd" type="datetime-local" required></label>
+                  <label class="dispatch-wide">Maximum dwell (min)<input name="maxDwellMinutes" type="number" min="1" max="1440" step="1" required></label>
                 </div>
                 <p class="dispatch-help" id="dispatch-availability"></p>
                 <p id="dispatch-create-feedback" class="dispatch-feedback" role="status" hidden></p>
-                <button type="submit" class="button primary" id="dispatch-create-submit">建立任務</button>
+                <button type="submit" class="button primary" id="dispatch-create-submit">Create task</button>
               </form>
             </section>
             <section class="dispatch-card" aria-labelledby="dispatch-tasks-title">
-              <h3 id="dispatch-tasks-title">任務進度</h3>
+              <h3 id="dispatch-tasks-title">Task progress</h3>
               <ul class="dispatch-list" id="dispatch-tasks"></ul>
-              <p class="dispatch-empty" id="dispatch-tasks-empty" hidden>目前沒有調度任務。</p>
+              <p class="dispatch-empty" id="dispatch-tasks-empty" hidden>No dispatch tasks yet.</p>
             </section>
           </div>
           <section class="dispatch-card" aria-labelledby="dispatch-alerts-title">
             <div class="dispatch-card-heading">
-              <h3 id="dispatch-alerts-title">告警處理</h3>
-              <label class="dispatch-alert-filter">狀態
+              <h3 id="dispatch-alerts-title">Alert workflow</h3>
+              <label class="dispatch-alert-filter">Status
                 <select id="dispatch-alert-filter">
-                  <option value="active">未結案</option>
-                  <option value="closed">已結案</option>
-                  <option value="all">全部</option>
+                  <option value="active">Open</option>
+                  <option value="closed">Closed</option>
+                  <option value="all">All</option>
                 </select>
               </label>
             </div>
             <form id="dispatch-action" class="dispatch-action" hidden>
               <h4 id="dispatch-action-title"></h4>
               <div class="dispatch-fields">
-                <label>處理動作<select name="action" required></select></label>
-                <label>操作人<input name="actor" maxlength="80" autocomplete="off" required></label>
-                <label id="dispatch-assignee-label" hidden>負責人<input name="assignee" maxlength="80" autocomplete="off"></label>
-                <label class="dispatch-wide"><span id="dispatch-note-label">處理備註</span><textarea name="note" maxlength="500" rows="2"></textarea></label>
+                <label>Action<select name="action" required></select></label>
+                <label>Operator<input name="actor" maxlength="80" autocomplete="off" required></label>
+                <label id="dispatch-assignee-label" hidden>Assignee<input name="assignee" maxlength="80" autocomplete="off"></label>
+                <label class="dispatch-wide"><span id="dispatch-note-label">Notes</span><textarea name="note" maxlength="500" rows="2"></textarea></label>
               </div>
               <div class="dispatch-actions">
-                <button type="submit" class="button primary">儲存處理結果</button>
-                <button type="button" class="button neutral" id="dispatch-cancel-action">取消</button>
+                <button type="submit" class="button primary">Save alert update</button>
+                <button type="button" class="button neutral" id="dispatch-cancel-action">Cancel</button>
               </div>
             </form>
             <p id="dispatch-action-feedback" class="dispatch-feedback" role="status" hidden></p>
@@ -338,36 +374,72 @@
     <section class="panel operations-panel" id="operations" aria-labelledby="operations-title">
       <header class="panel-header">
         <div>
-          <h2 id="operations-title">运营监控</h2>
-          <p id="operations-status" role="status">正在读取运营数据</p>
+          <h2 id="operations-title">Fleet health and efficiency</h2>
+          <p id="operations-status" role="status">Loading operations data</p>
         </div>
-        <label class="operations-filter">查看范围<select id="operations-vehicle"><option value="">全部车辆</option></select></label>
+        <label class="operations-filter">Vehicle scope<select id="operations-vehicle"><option value="">All vehicles</option></select></label>
       </header>
+      <div id="operations-kpis" class="operations-kpis"></div>
       <div class="operations-grid" id="operations-grid" hidden>
-        <section aria-labelledby="quality-title"><h3 id="quality-title">GPS 数据质量</h3><div id="operations-quality"></div></section>
-        <section aria-labelledby="alerts-title"><h3 id="alerts-title">告警与车辆健康</h3><div id="operations-alerts"></div></section>
-        <section aria-labelledby="zones-title"><h3 id="zones-title">围栏与路线</h3><div id="operations-zones"></div></section>
-        <section aria-labelledby="trips-title"><h3 id="trips-title">行程与停车</h3><div id="operations-trips"></div></section>
+        <div id="fleet-trends" class="fleet-trends"></div>
+        <div class="operations-priority">
+        <section class="ops-risk" aria-labelledby="risk-title"><h3 id="risk-title"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>Vehicle risk</h3><div id="operations-risk"></div></section>
+        <section class="ops-alerts" aria-labelledby="alerts-title"><h3 id="alerts-title"><svg class="icon" aria-hidden="true"><use href="#i-dispatch"></use></svg>Alerts and vehicle health</h3><div id="operations-alerts"></div></section>
+        </div>
+        <div class="operations-detail-grid">
+        <section aria-labelledby="quality-title"><h3 id="quality-title"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"></use></svg>GPS quality</h3><div id="operations-quality"></div></section>
+        <section aria-labelledby="zones-title">
+          <h3 id="zones-title"><svg class="icon" aria-hidden="true"><use href="#i-pin"></use></svg>Geofences and routes</h3>
+          <div id="operations-zones"></div>
+          <details id="geography-config" class="geography-config">
+            <summary>Configure a geofence or route corridor</summary>
+            <p class="geography-note">Route deviation is measured against the configured corridor using trusted GPS fixes.</p>
+            <form id="geography-form" hidden>
+              <label id="geography-auth" hidden>Dispatch access token<input name="token" type="password" autocomplete="off" spellcheck="false"></label>
+              <label>Rule type<select name="kind"><option value="zone">Circular geofence</option><option value="route">Route corridor</option></select></label>
+              <div class="geography-fields">
+                <label>Rule ID<input name="id" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></label>
+                <label>Name<input name="name" required maxlength="80"></label>
+              </div>
+              <fieldset id="geography-zone" class="geography-fields">
+                <legend>Geofence properties</legend>
+                <label>Category<select name="category"><option value="general">General</option><option value="stop">Planned stop</option><option value="restricted">Restricted</option></select></label>
+                <label>Latitude<input name="latitude" type="number" min="-90" max="90" step="any" required></label>
+                <label>Longitude<input name="longitude" type="number" min="-180" max="180" step="any" required></label>
+                <label>Radius (m)<input name="radiusM" type="number" min="1" step="any" required></label>
+              </fieldset>
+              <fieldset id="geography-route" class="geography-fields" hidden disabled>
+                <legend>Corridor properties</legend>
+                <label>Half-width (m)<input name="corridorM" type="number" min="1" step="any" required></label>
+                <label>Vehicle IDs (optional, comma-separated)<input name="vehicleIds"></label>
+                <label class="geography-wide">Coordinates as [latitude, longitude] pairs<textarea name="points" rows="3" placeholder="[[11.89, 75.74], [11.91, 75.76]]" required></textarea></label>
+              </fieldset>
+              <button class="button primary" type="submit">Add rule</button>
+            </form>
+            <p id="geography-feedback" class="dispatch-feedback" role="status" hidden></p>
+          </details>
+        </section>
+        <section aria-labelledby="trips-title"><h3 id="trips-title"><svg class="icon" aria-hidden="true"><use href="#i-route"></use></svg>Trips and stops</h3><div id="operations-trips"></div></section>
         <section aria-labelledby="efficiency-title">
-          <h3 id="efficiency-title">运营效率</h3>
-          <label class="operations-filter operations-period" id="operations-period-label" hidden>统计日期<select id="operations-period"><option value="">全部可用日期</option></select></label>
+          <h3 id="efficiency-title"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>Operating efficiency</h3>
+          <label class="operations-filter operations-period" id="operations-period-label" hidden>Reporting day<select id="operations-period"><option value="">All available days</option></select></label>
           <div id="operations-efficiency"></div>
         </section>
-        <section aria-labelledby="risk-title"><h3 id="risk-title">车辆风险</h3><div id="operations-risk"></div></section>
+        </div>
       </div>
     </section>
 
     <section class="panel history-panel" id="history" aria-labelledby="history-title">
       <header class="panel-header">
-        <div><h2 id="history-title">历史轨迹与回放</h2><p id="history-description">选择车辆和时间范围，查看 GPS 采样点。</p></div>
+        <div><h2 id="history-title">Track history and replay</h2><p id="history-description">Choose a vehicle and time range to inspect GPS samples.</p></div>
       </header>
       <div class="history-content">
         <form class="history-filters" id="history-filters">
-          <label>车辆<select id="history-vehicle" aria-label="回放车辆"><option value="">暂无车辆</option></select></label>
-          <label>开始时间<input id="history-start" type="datetime-local"></label>
-          <label>结束时间<input id="history-end" type="datetime-local"></label>
-          <label class="history-trust"><input id="history-trusted" type="checkbox" checked>仅显示可信采样点</label>
-          <button type="submit" id="load-track" class="button primary">载入轨迹</button>
+          <label>Vehicles<select id="history-vehicle" aria-label="Replay vehicle"><option value="">No vehicles available</option></select></label>
+          <label>Start time<input id="history-start" type="datetime-local"></label>
+          <label>End time<input id="history-end" type="datetime-local"></label>
+          <label class="history-trust"><input id="history-trusted" type="checkbox" checked>Trusted samples only</label>
+          <button type="submit" id="load-track" class="button primary">Load track</button>
         </form>
         <p id="track-notice" class="track-notice" role="status" hidden></p>
       </div>

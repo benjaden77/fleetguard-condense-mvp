@@ -1,18 +1,18 @@
 const taskStates = {
-  scheduled: '已排程', overdue: '逾期未抵達', arrived: '已抵達', departed: '已離開'
+  scheduled: 'Scheduled', overdue: 'Overdue', arrived: 'Arrived', departed: 'Departed'
 };
 const alertStates = {
-  open: '待確認', acknowledged: '已確認', in_progress: '處理中', closed: '已結案'
+  open: 'Open', acknowledged: 'Acknowledged', in_progress: 'In progress', closed: 'Closed'
 };
 const alertTypes = {
-  late_arrival: '延遲抵達', dwell_exceeded: '目的地超時停留', origin_dwell_exceeded: '前一站超時停留'
+  late_arrival: 'Late arrival', dwell_exceeded: 'Excess destination dwell', origin_dwell_exceeded: 'Excess origin dwell'
 };
-const timeliness = { early: '提早抵達', on_time: '準時抵達', late: '延遲抵達' };
-const actionLabels = { acknowledge: '確認收到', assign: '指派負責人', close: '結案' };
-const historyLabels = { ...actionLabels, opened: '系統觸發', condition_resolved: '異常解除' };
-const severityNames = { info: '提示', warning: '警告', high: '高', critical: '緊急' };
-const timeFormatter = new Intl.DateTimeFormat('zh-TW', { dateStyle: 'medium', timeStyle: 'short', hour12: false });
-const numberFormatter = new Intl.NumberFormat('zh-TW', { maximumFractionDigits: 1 });
+const timeliness = { early: 'Early arrival', on_time: 'On time', late: 'Late arrival' };
+const actionLabels = { acknowledge: 'Acknowledge', assign: 'Assign owner', close: 'Close' };
+const historyLabels = { ...actionLabels, opened: 'Detected by system', condition_resolved: 'Condition cleared' };
+const severityNames = { info: 'Info', warning: 'Warning', high: 'High', critical: 'Critical' };
+const timeFormatter = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+const numberFormatter = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 
 function node(tag, text = '', className = '') {
   const result = document.createElement(tag);
@@ -23,7 +23,7 @@ function node(tag, text = '', className = '') {
 
 function timeText(iso) {
   const date = new Date(iso);
-  return iso && Number.isFinite(date.getTime()) ? timeFormatter.format(date) : '尚未觀測到';
+  return iso && Number.isFinite(date.getTime()) ? timeFormatter.format(date) : 'No observation';
 }
 
 function numberText(value, suffix = '') {
@@ -34,7 +34,7 @@ function durationText(value) {
   if (!Number.isFinite(value)) return '—';
   const seconds = Math.max(0, Math.round(value));
   const minutes = Math.floor(seconds / 60);
-  return minutes ? `${numberText(minutes)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  return minutes ? `${numberText(minutes)} min ${seconds % 60} s` : `${seconds} s`;
 }
 
 function defList(rows, className = 'dispatch-facts') {
@@ -84,13 +84,13 @@ function setChoices(select, choices, placeholder) {
 function failureMessage(error) {
   switch (error.status) {
     case 400:
-    case 422: return '請檢查選取的項目、時間與欄位內容。';
+    case 422: return 'Check the selected options, times, and field values.';
     case 401:
-    case 403: return '無法驗證調度操作權限，請檢查權杖和存取設定。';
-    case 404: return '找不到所選項目，請重新整理後再試。';
-    case 409: return '告警或任務狀態已變更，請確認最新狀態再操作。';
-    case 429: return '操作太頻繁，請稍後再試。';
-    default: return '暫時無法完成操作，請稍後再試。';
+    case 403: return 'Dispatch authorization needed. Check the token and try again.';
+    case 404: return 'Item unavailable. Refresh and try again.';
+    case 409: return 'The alert or task changed. Review its latest status and try again.';
+    case 429: return 'Too many requests. Try again shortly.';
+    default: return 'Dispatch request failed. Try again shortly.';
   }
 }
 
@@ -152,6 +152,7 @@ export function createDispatchView({ locateVehicle }) {
   let selectedAlert = null;
   let activeToken = '';
   let tokenRejected = false;
+  let verifyingToken = false;
   let taskRequest;
   let actionRequest;
   let refreshId = 0;
@@ -168,18 +169,32 @@ export function createDispatchView({ locateVehicle }) {
     item.id = `dispatch-task-${task.id}`;
     item.tabIndex = -1;
     const heading = node('div', '', 'dispatch-item-heading');
-    heading.append(node('h4', task.title), badge(taskStates[task.status] ?? '狀態待確認', task.status === 'overdue'));
+    heading.append(node('h4', task.title), badge(taskStates[task.status] ?? 'Unknown status', task.status === 'overdue'));
     const zoneName = id => zones.get(id) ?? id;
     const context = task.originZoneId
       ? `${task.vehicleId} · ${zoneName(task.originZoneId)} → ${zoneName(task.zoneId)}`
       : `${task.vehicleId} · ${zoneName(task.zoneId)}`;
-    item.append(heading, node('p', context, 'dispatch-item-context'), defList([
-      ['最早抵達', timeText(task.windowStart)],
-      ['最晚抵達', timeText(task.windowEnd)],
-      ['觀測抵達', task.arrivalAt && timeliness[task.timeliness] ? `${timeText(task.arrivalAt)} · ${timeliness[task.timeliness]}` : timeText(task.arrivalAt)],
-      ['觀測離開', timeText(task.departureAt)],
-      ['最長停留', numberText(task.maxDwellMinutes, ' 分鐘')]
+    const progress = node('ol', '', 'dispatch-task-progress');
+    progress.setAttribute('aria-label', 'Observed transport stages');
+    const stage = task.departureAt ? 2 : task.arrivalAt ? 1 : 0;
+    for (const [index, label] of ['Scheduled', 'Destination arrival', 'Destination departure'].entries()) {
+      const step = node('li', label, index <= stage ? 'observed' : 'pending');
+      if (index === stage) step.setAttribute('aria-current', 'step');
+      progress.append(step);
+    }
+    const details = node('details', '', 'dispatch-task-details');
+    details.dataset.task = task.id;
+    details.append(node('summary', 'Task details'), defList([
+      ['Earliest arrival', timeText(task.windowStart)],
+      ['Latest arrival', timeText(task.windowEnd)],
+      ['Observed arrival', task.arrivalAt && timeliness[task.timeliness] ? `${timeText(task.arrivalAt)} · ${timeliness[task.timeliness]}` : timeText(task.arrivalAt)],
+      ['Observed departure', timeText(task.departureAt)],
+      ['Maximum dwell', numberText(task.maxDwellMinutes, ' min')]
     ]));
+    if (fleetVehicles.some(vehicle => vehicle.vehicleId === task.vehicleId)) {
+      details.append(button('Locate assigned vehicle', 'button neutral', () => locateVehicle(task.vehicleId)));
+    }
+    item.append(heading, node('p', context, 'dispatch-item-context'), progress, details);
     return item;
   }
 
@@ -216,41 +231,41 @@ export function createDispatchView({ locateVehicle }) {
       return;
     }
     ui.action.hidden = false;
-    ui.actionTitle.textContent = `${alertTypes[selectedAlert.type] ?? '調度告警'} · ${selectedAlert.taskTitle ?? selectedAlert.taskId}`;
-    setChoices(alertInputs.action, choices, '選擇處理動作');
+    ui.actionTitle.textContent = `${alertTypes[selectedAlert.type] ?? 'Dispatch alert'} · ${selectedAlert.taskTitle ?? selectedAlert.taskId}`;
+    setChoices(alertInputs.action, choices, 'Select an action');
     if (!alertInputs.action.value) alertInputs.action.value = choices[0][0];
     const assigning = alertInputs.action.value === 'assign';
     ui.assignee.hidden = !assigning;
     alertInputs.assignee.required = assigning;
     const closing = alertInputs.action.value === 'close';
     alertInputs.note.required = closing;
-    ui.noteLabel.textContent = closing ? '結案原因（必填）' : '處理備註';
+    ui.noteLabel.textContent = closing ? 'Close reason (required)' : 'Notes';
   }
 
   function renderAlert(alert, tasks, zones, canWrite) {
     const item = node('li', '', 'dispatch-item');
     const heading = node('div', '', 'dispatch-item-heading');
-    heading.append(node('h4', alertTypes[alert.type] ?? '調度告警'), badge(alertStates[alert.status] ?? '狀態待確認', alert.status === 'open'));
+    heading.append(node('h4', alertTypes[alert.type] ?? 'Dispatch alert'), badge(alertStates[alert.status] ?? 'Unknown status', alert.status === 'open'));
     const task = tasks.get(alert.taskId);
     const vehicleId = alert.vehicleId ?? task?.vehicleId;
     const currentVehicle = fleetVehicles.find(vehicle => vehicle.vehicleId === vehicleId);
     item.append(heading, node('p', [alert.taskTitle ?? task?.title ?? alert.taskId, vehicleId].filter(Boolean).join(' · '), 'dispatch-item-context'));
-    const evidenceState = alert.conditionActive === true ? '仍在發生'
-      : alert.conditionActive === false ? '已解除' : '尚未確認';
+    const evidenceState = alert.conditionActive === true ? 'Active'
+      : alert.conditionActive === false ? 'Cleared' : 'Unconfirmed';
     const facts = [
-      ['發現時間', timeText(alert.detectedAt)],
-      ['嚴重程度', severityNames[alert.severity] ?? '—'],
-      ['異常情況', evidenceState]
+      ['Detected', timeText(alert.detectedAt)],
+      ['Severity', severityNames[alert.severity] ?? '—'],
+      ['Condition', evidenceState]
     ];
-    if (alert.zoneId) facts.push(['事件圍欄', zones.get(alert.zoneId) ?? alert.zoneId]);
-    if (alert.details?.windowEnd) facts.push(['最晚抵達', timeText(alert.details.windowEnd)]);
+    if (alert.zoneId) facts.push(['Geofence', zones.get(alert.zoneId) ?? alert.zoneId]);
+    if (alert.details?.windowEnd) facts.push(['Latest arrival', timeText(alert.details.windowEnd)]);
     if (Number.isFinite(alert.details?.observedDwellSeconds)) {
-      facts.push(['觀測停留', durationText(alert.details.observedDwellSeconds)]);
-      facts.push(['停留上限', durationText(alert.details.limitSeconds)]);
+      facts.push(['Observed dwell', durationText(alert.details.observedDwellSeconds)]);
+      facts.push(['Dwell limit', durationText(alert.details.limitSeconds)]);
     }
-    if (alert.assignee) facts.push(['負責人', alert.assignee]);
-    if (alert.conditionResolvedAt) facts.push(['異常解除', timeText(alert.conditionResolvedAt)]);
-    if (alert.resolvedAt) facts.push(['告警結案', timeText(alert.resolvedAt)]);
+    if (alert.assignee) facts.push(['Owner', alert.assignee]);
+    if (alert.conditionResolvedAt) facts.push(['Condition cleared', timeText(alert.conditionResolvedAt)]);
+    if (alert.resolvedAt) facts.push(['Alert closed', timeText(alert.resolvedAt)]);
     item.append(defList(facts));
     const actions = node('div', '', 'dispatch-actions');
     function addAction(key, label, handler) {
@@ -258,25 +273,25 @@ export function createDispatchView({ locateVehicle }) {
       control.dataset.dispatchFocus = `${key}:${alert.id}`;
       actions.append(control);
     }
-    if (task) addAction('task', '查看任務', () => focusTask(task.id));
+    if (task) addAction('task', 'View task', () => focusTask(task.id));
     if (currentVehicle && Number.isFinite(currentVehicle.latitude) && Number.isFinite(currentVehicle.longitude)) {
-      addAction('locate', '在地圖定位', () => locateVehicle(vehicleId));
+      addAction('locate', 'Locate vehicle', () => locateVehicle(vehicleId));
     }
     if (canWrite && allowedActions(alert).length) {
-      addAction('action', '處理告警', event => showAction(alert, event.currentTarget));
+      addAction('action', 'Manage alert', event => showAction(alert, event.currentTarget));
     }
     if (actions.childElementCount) item.append(actions);
     if (alert.history?.length) {
       const details = node('details', '', 'dispatch-history');
       details.dataset.history = alert.id;
-      const summary = node('summary', `處理紀錄（${alert.history.length}）`);
+      const summary = node('summary', `History (${alert.history.length})`);
       summary.dataset.dispatchFocus = `history:${alert.id}`;
       details.append(summary);
       const history = node('ol', '', 'dispatch-history-list');
       for (const entry of [...alert.history].reverse()) {
         const item = node('li');
         item.append(node('strong', [historyLabels[entry.action] ?? entry.action, entry.actor, timeText(entry.at)].filter(Boolean).join(' · ')));
-        if (entry.assignee) item.append(node('p', `負責人 ${entry.assignee}`));
+        if (entry.assignee) item.append(node('p', `Owner ${entry.assignee}`));
         if (entry.note) item.append(node('p', entry.note));
         history.append(item);
       }
@@ -288,15 +303,15 @@ export function createDispatchView({ locateVehicle }) {
 
   function render() {
     const message = failed
-      ? snapshot ? '本次同步失敗，以下為上次讀取的資料。' : unavailable ? '目前的服務未提供調度功能。' : '暫時無法讀取調度資料，可使用頁面頂端的重新整理按鈕。'
-      : snapshot?.enabled === false ? '調度功能未啟用。'
-        : snapshot?.locked ? tokenRejected ? '無法驗證權杖，請再試一次。'
-          : snapshot.requiresToken ? '請輸入權杖以查看調度資料。' : '目前的連線無法存取調度資料。'
-          : snapshot ? '' : '正在讀取調度資料';
+      ? snapshot ? 'Sync failed. Showing the last successful update.' : unavailable ? 'Dispatch is unavailable for this service.' : 'Dispatch could not be loaded. Refresh and try again.'
+      : snapshot?.enabled === false ? 'Dispatch is disabled.'
+        : snapshot?.locked ? tokenRejected ? 'Token rejected. Paste the dispatch token and try again.'
+          : snapshot.requiresToken ? 'Enter a dispatch token to unlock this workspace.' : 'This connection cannot access dispatch.'
+          : snapshot ? '' : 'Loading dispatch data';
     if (ui.status.textContent !== message) ui.status.textContent = message;
     ui.status.hidden = !message;
     ui.freshness.hidden = !fetchedAt;
-    if (fetchedAt) ui.freshness.textContent = `最近讀取 ${timeText(fetchedAt)}`;
+    if (fetchedAt) ui.freshness.textContent = `Last synced ${timeText(fetchedAt)}`;
     ui.content.hidden = !snapshot || snapshot.enabled === false;
     if (!snapshot) return;
     ui.auth.hidden = !snapshot.requiresToken || !snapshot.locked;
@@ -327,15 +342,15 @@ export function createDispatchView({ locateVehicle }) {
     });
     const zones = (apiZones ?? configuredZones).map(zone => [zone.id, zone.name ?? zone.id]);
     const ready = canWrite && !failed && vehicles.length > 0 && zones.length > 0;
-    setChoices(taskInputs.vehicleId, vehicles, vehicles.length ? '選擇車輛' : '尚無可選車輛');
-    setChoices(taskInputs.zoneId, zones, zones.length ? '選擇目的地圍欄' : '尚無已設定圍欄');
-    setChoices(taskInputs.originZoneId, zones, '不指定前一站');
+    setChoices(taskInputs.vehicleId, vehicles, vehicles.length ? 'Select a vehicle' : 'No vehicles available');
+    setChoices(taskInputs.zoneId, zones, zones.length ? 'Select a destination geofence' : 'No configured geofences');
+    setChoices(taskInputs.originZoneId, zones, 'No origin geofence');
     for (const input of taskInputs) input.disabled = savingTask || !ready;
     ui.createSubmit.disabled = savingTask || !ready;
-    ui.availability.textContent = !canWrite ? '此連線僅開放查詢。'
-      : failed ? '同步恢復後即可建立任務。'
-      : !vehicles.length || !zones.length ? '需先有車輛和已設定的目的地圍欄。'
-      : `到達時間使用此裝置時區（${timeZone}）。`;
+    ui.availability.textContent = !canWrite ? 'This connection has read-only access.'
+      : failed ? 'Task creation resumes after a successful sync.'
+      : !vehicles.length || !zones.length ? 'Choose a vehicle and configure a destination geofence first.'
+      : `Arrival times use your device time zone (${timeZone})。`;
 
     if (selectedAlert) {
       const latest = snapshot.alerts.find(alert => alert.id === selectedAlert.id);
@@ -351,21 +366,22 @@ export function createDispatchView({ locateVehicle }) {
     if (signature === nextSignature) return;
     signature = nextSignature;
     const root = defList([
-      ['調度任務', numberText(snapshot.metrics.totalTasks)],
-      ['已驗證抵達', numberText(snapshot.metrics.verifiedArrivals)],
-      ['準時率', numberText(snapshot.metrics.onTimeRatePct, '%'), `依 ${numberText(snapshot.metrics.verifiedArrivals)} 筆已驗證抵達`],
-      ['逾期未抵達', numberText(snapshot.metrics.overdueTasks)],
-      ['未結案告警', numberText(snapshot.metrics.openAlerts + snapshot.metrics.acknowledgedAlerts + snapshot.metrics.inProgressAlerts)],
-      ['仍在發生的異常', numberText(snapshot.metrics.activeConditions)],
-      ['平均超時停留', durationText(snapshot.metrics.averageExcessDwellSeconds),
-        Number.isFinite(snapshot.metrics.excessDwellObservationCount) ? `樣本 ${numberText(snapshot.metrics.excessDwellObservationCount)} 筆` : ''],
-      ['確認耗時中位數', durationText(snapshot.metrics.medianTimeToAckSeconds),
-        Number.isFinite(snapshot.metrics.timeToAckObservationCount) ? `樣本 ${numberText(snapshot.metrics.timeToAckObservationCount)} 筆` : '']
+      ['Dispatch tasks', numberText(snapshot.metrics.totalTasks)],
+      ['Observed arrivals', numberText(snapshot.metrics.verifiedArrivals)],
+      ['On-time rate', numberText(snapshot.metrics.onTimeRatePct, '%'), `Based on ${numberText(snapshot.metrics.verifiedArrivals)} observed arrivals`],
+      ['Overdue', numberText(snapshot.metrics.overdueTasks)],
+      ['Open alerts', numberText(snapshot.metrics.openAlerts + snapshot.metrics.acknowledgedAlerts + snapshot.metrics.inProgressAlerts)],
+      ['Active conditions', numberText(snapshot.metrics.activeConditions)],
+      ['Average excess dwell', durationText(snapshot.metrics.averageExcessDwellSeconds),
+        Number.isFinite(snapshot.metrics.excessDwellObservationCount) ? `Samples: ${numberText(snapshot.metrics.excessDwellObservationCount)}` : ''],
+      ['Median time to acknowledge', durationText(snapshot.metrics.medianTimeToAckSeconds),
+        Number.isFinite(snapshot.metrics.timeToAckObservationCount) ? `Samples: ${numberText(snapshot.metrics.timeToAckObservationCount)}` : '']
     ]);
     ui.metrics.replaceChildren(...root.children);
     const savedTaskFocus = ui.tasks.contains(document.activeElement) ? document.activeElement.id : '';
     const savedAlertFocus = ui.alerts.contains(document.activeElement) ? document.activeElement.dataset.dispatchFocus : '';
     const openHistory = new Set([...ui.alerts.querySelectorAll('details[open]')].map(item => item.dataset.history));
+    const openTasks = new Set([...ui.tasks.querySelectorAll('details[open]')].map(item => item.dataset.task));
     const tasks = new Map(snapshot.tasks.map(task => [task.id, task]));
     const zoneNames = new Map(zones);
     ui.tasks.replaceChildren(...snapshot.tasks.map(task => renderTask(task, zoneNames)));
@@ -374,8 +390,9 @@ export function createDispatchView({ locateVehicle }) {
     const alerts = snapshot.alerts.filter(alert => filter === 'all' || (filter === 'closed') === (alert.status === 'closed'));
     ui.alerts.replaceChildren(...alerts.map(alert => renderAlert(alert, tasks, zoneNames, canWrite)));
     ui.alertsEmpty.hidden = Boolean(alerts.length);
-    ui.alertsEmpty.textContent = filter === 'active' ? '目前沒有未結案告警。' : filter === 'closed' ? '目前沒有已結案告警。' : '目前沒有告警。';
+    ui.alertsEmpty.textContent = filter === 'active' ? 'No open alerts.' : filter === 'closed' ? 'No closed alerts.' : 'No alerts.';
     for (const detail of ui.alerts.querySelectorAll('details')) detail.open = openHistory.has(detail.dataset.history);
+    for (const detail of ui.tasks.querySelectorAll('details')) detail.open = openTasks.has(detail.dataset.task);
     if (savedTaskFocus) byId(savedTaskFocus)?.focus({ preventScroll: true });
     if (savedAlertFocus) [...ui.alerts.querySelectorAll('[data-dispatch-focus]')].find(control => control.dataset.dispatchFocus === savedAlertFocus)?.focus({ preventScroll: true });
   }
@@ -398,8 +415,15 @@ export function createDispatchView({ locateVehicle }) {
       }
     } catch (error) {
       if (revision !== refreshId) return;
-      failed = true;
-      unavailable = error.status === 404 || error.status === 501;
+      if (activeToken && [401, 403].includes(error.status)) {
+        activeToken = '';
+        tokenRejected = true;
+        snapshot = { enabled: true, locked: true, requiresToken: true, canWrite: false, tasks: [], alerts: [], metrics: {} };
+        failed = false;
+      } else {
+        failed = true;
+        unavailable = error.status === 404 || error.status === 501;
+      }
     } finally {
       if (revision === refreshId) {
         inFlight = false;
@@ -411,13 +435,14 @@ export function createDispatchView({ locateVehicle }) {
   function tokenFor(target) {
     if (!snapshot.requiresToken) return '';
     if (activeToken) return activeToken;
-    feedback(target, '請先輸入調度操作權杖。', true);
+    feedback(target, 'Enter the dispatch token first.', true);
     ui.token.focus();
     return null;
   }
 
   ui.auth.addEventListener('submit', async event => {
     event.preventDefault();
+    if (verifyingToken) return;
     const token = ui.token.value.trim();
     if (!token) {
       ui.token.focus();
@@ -426,7 +451,15 @@ export function createDispatchView({ locateVehicle }) {
     activeToken = token;
     tokenRejected = false;
     ui.token.value = '';
-    await refresh(true);
+    const submit = ui.auth.querySelector('button[type="submit"]');
+    verifyingToken = submit.disabled = true;
+    submit.textContent = 'Checking access…';
+    try {
+      await refresh(true);
+    } finally {
+      verifyingToken = submit.disabled = false;
+      submit.textContent = 'Unlock';
+    }
     (snapshot?.locked ? ui.token : ui.clearToken).focus({ preventScroll: true });
   });
   ui.clearToken.addEventListener('click', async () => {
@@ -449,11 +482,11 @@ export function createDispatchView({ locateVehicle }) {
     const end = new Date(values.windowEnd);
     const title = values.title?.trim();
     if (!title || !Number.isFinite(+start) || !Number.isFinite(+end) || end <= start) {
-      feedback(ui.createFeedback, '請輸入任務名稱，並確認最晚到達時間晚於最早到達時間。', true);
+      feedback(ui.createFeedback, 'Enter a task name and choose a latest arrival after the earliest arrival.', true);
       return;
     }
     if (values.originZoneId && values.zoneId === values.originZoneId) {
-      feedback(ui.createFeedback, '前一站和目的地須使用不同的圍欄。', true);
+      feedback(ui.createFeedback, 'Choose different origin and destination geofences.', true);
       return;
     }
     const token = tokenFor(ui.createFeedback);
@@ -470,7 +503,7 @@ export function createDispatchView({ locateVehicle }) {
       await requestDispatch('/tasks', { token, payload: { ...payload, requestId: taskRequest.requestId } });
       taskRequest = null;
       ui.create.reset();
-      feedback(ui.createFeedback, '任務已建立。');
+      feedback(ui.createFeedback, 'Task created.');
       await refresh(true);
     } catch (error) {
       feedback(ui.createFeedback, failureMessage(error), true);
@@ -487,11 +520,11 @@ export function createDispatchView({ locateVehicle }) {
     feedback(ui.actionFeedback);
     const { action, actor, assignee, note } = Object.fromEntries(new FormData(ui.action));
     if (!actor?.trim() || (action === 'assign' && !assignee?.trim())) {
-      feedback(ui.actionFeedback, '請填寫操作人。指派時也須填寫負責人。', true);
+      feedback(ui.actionFeedback, 'Enter the operator and, for assignments, an owner.', true);
       return;
     }
     if (action === 'close' && !note?.trim()) {
-      feedback(ui.actionFeedback, '結案時須填寫結案原因。', true);
+      feedback(ui.actionFeedback, 'Enter a reason to close the alert.', true);
       alertInputs.note.focus();
       return;
     }
@@ -509,7 +542,7 @@ export function createDispatchView({ locateVehicle }) {
       await requestDispatch(`/alerts/${encodeURIComponent(record.id)}`, { token, payload: { ...payload, requestId: actionRequest.requestId } });
       actionRequest = null;
       resetAction();
-      feedback(ui.actionFeedback, '已儲存告警處理結果。');
+      feedback(ui.actionFeedback, 'Alert update saved.');
       await refresh(true);
       ui.alertFilter.focus({ preventScroll: true });
     } catch (error) {
