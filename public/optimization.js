@@ -675,7 +675,7 @@ function failure(error) {
   return 'The update could not be saved. Try again.';
 }
 
-export function createOptimizationView() {
+export function createOptimizationView({ onOrderSelected } = {}) {
   const get = id => document.getElementById(`planning-${id}`);
   const ui = Object.fromEntries(['status','clock','mode','refresh','order-start','auth','token','content',
     'recommendation-label','recommendation','reason','metrics','road-source','map','map-mode','map-fit','map-status','map-legend','fuel-legend',
@@ -1278,6 +1278,7 @@ export function createOptimizationView() {
   });
   ui.shipment.addEventListener('change', () => {
     inspection = null;
+    onOrderSelected?.(ui.shipment.value);
     render();
   });
   ui['compare-mode']?.addEventListener('change', render);
@@ -1341,6 +1342,11 @@ export function createOptimizationView() {
   });
 
   return {
+    setSelectedShipment(id) {
+      if (!id) return;
+      nextShipment = id;
+      if (visible) render();
+    },
     setVisible(show) {
       if (visible === show) return;
       visible = show;

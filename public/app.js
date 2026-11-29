@@ -3,6 +3,7 @@ import { createOperationsView } from './intelligence.js';
 import { createDispatchView } from './dispatch.js';
 import { createOptimizationView } from './optimization.js';
 import { createFleetMonitor, englishLabel, reading } from './fleet-monitor.js';
+import { createSimulationView } from './simulation.js';
 
 const find = id => document.getElementById(id);
 const statusLabels = {
@@ -92,7 +93,8 @@ const timeFormatter = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium', ho
 const dateFormatter = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
 const operations = createOperationsView(iso => displayTime(iso, true), selectVehicle);
 const dispatch = createDispatchView({ locateVehicle: locateDispatchVehicle });
-const optimization = createOptimizationView();
+const optimization = createOptimizationView({ onOrderSelected: id => simulation.setSelectedOrder(id) });
+const simulation = createSimulationView({ onOrderSelected: id => optimization.setSelectedShipment(id) });
 const monitor = createFleetMonitor({ inspector: find('vehicle-inspector'), trends: find('fleet-trends'), onSelect: selectVehicle });
 const roadToggle = createNode('button', 'button neutral', 'Use matched road positions');
 roadToggle.type = 'button';
@@ -636,14 +638,16 @@ async function loadTrack(event) {
 }
 
 function highlightNavigation(scroll = true) {
-  const active = ['#history', '#operations', '#dispatch', '#overview'].includes(location.hash) ? location.hash : '#optimization';
+  const active = ['#optimization', '#history', '#operations', '#dispatch', '#overview'].includes(location.hash) ? location.hash : '#simulation';
   const planning = active === '#optimization';
+  const simulationActive = active === '#simulation';
   const overview = active === '#overview';
   const replay = active === '#history';
   const primary = document.querySelector('.primary-grid');
   const pageHeader = document.querySelector('.page-header');
   find('optimization').hidden = !planning;
-  find('overview').hidden = planning;
+  find('simulation').hidden = !simulationActive;
+  find('overview').hidden = planning || simulationActive;
   const visible = {
     '#dispatch': active === '#dispatch',
     '#operations': active === '#operations',
@@ -674,8 +678,9 @@ function highlightNavigation(scroll = true) {
     stopPlayback();
   }
   optimization.setVisible(planning);
+  simulation.setVisible(simulationActive);
   monitor.setVisible(active === '#operations' ? 'operations' : active === '#overview' ? 'overview' : '');
-  if (!planning && scroll) {
+  if (!planning && !simulationActive && scroll) {
     requestAnimationFrame(() => {
       if (active === location.hash) find('overview').scrollIntoView({ block: 'start' });
     });

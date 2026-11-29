@@ -7,6 +7,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from fleetguard.dashboard import DashboardIntelligence, public_point
@@ -17,6 +18,7 @@ from fleetguard.live_ingest import MAX_REQUEST_BYTES, LiveIngest, timestamp_now,
 from fleetguard.log_source import LogSource
 from fleetguard.planning import PlanningError, RemotePlanning, planning_from_env
 from fleetguard.settings import intelligence_options
+from fleetguard.simulation_runtime import SIMULATION_PATH, simulation_command, simulation_from_env, simulation_run_id
 from fleetguard.telemetry import iso_timestamp, parse_timestamp
 
 
@@ -28,6 +30,7 @@ ASSETS = {
 
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/optimization-v31.css": ("optimization-v31.css", "text/css; charset=utf-8"),
+    "/simulation.css": ("simulation.css", "text/css; charset=utf-8"),
     "/fleet-monitor.css": ("fleet-monitor.css", "text/css; charset=utf-8"),
 
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -39,6 +42,7 @@ ASSETS = {
     "/dispatch.js": ("dispatch.js", "text/javascript; charset=utf-8"),
 
     "/optimization.js": ("optimization.js", "text/javascript; charset=utf-8"),
+    "/simulation.js": ("simulation.js", "text/javascript; charset=utf-8"),
 
     "/gps-map.js": ("gps-map.js", "text/javascript; charset=utf-8"),
 
@@ -100,6 +104,8 @@ class FleetHandler(BaseHTTPRequestHandler):
             handler(urlsplit(self.path))
         except (RequestError, DispatchError, PlanningError) as error:
             self.close_connection = True
+            if error.status == 401 and self.command == "POST" and not self._post_body_started:
+                self.discard_rejected_body()
             self.send_json(error.status, {"error": str(error)})
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -112,9 +118,37 @@ class FleetHandler(BaseHTTPRequestHandler):
         self.safe_request(self.get_route)
 
     def do_POST(self):
+        self._post_body_started = False
         self.safe_request(self.post_route)
 
+    def discard_rejected_body(self):
+        # A small unread body can reset the connection before the client receives the 401.
+        if self.headers.get("Transfer-Encoding"):
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return
+        if not 0 < length <= MAX_DISPATCH_JSON_BYTES:
+            return
+        previous_timeout = self.connection.gettimeout()
+        deadline = monotonic() + 0.1
+        try:
+            while length and (remaining := deadline - monotonic()) > 0:
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(length)
+                if not chunk:
+                    break
+                length -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def get_route(self, url):
+        if url.path == SIMULATION_PATH:
+            return self.send_json(200, self.server.simulation_response(self.authorized_panel(self.server.planning_auth)))
+
         if url.path == "/api/fleet":
             return self.send_json(200, self.server.fleet_response())
 
@@ -176,6 +210,12 @@ class FleetHandler(BaseHTTPRequestHandler):
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
     def post_route(self, url):
+        if url.path == SIMULATION_PATH:
+            if not self.authorized_panel(self.server.planning_auth):
+                raise RequestError(401, "A valid optimization token or local connection is required.")
+            status, response = self.server.simulation_operation(self.read_json(MAX_DISPATCH_JSON_BYTES))
+            return self.send_json(status, response)
+
         if url.path == GEOGRAPHY:
             if not self.server.geography_enabled:
                 raise RequestError(404, "Geography editing is unavailable.")
@@ -257,7 +297,9 @@ class FleetHandler(BaseHTTPRequestHandler):
             raise RequestError(405, "This connection provides read-only optimization results.")
         if not self.authorized_panel(self.server.planning_auth):
             raise RequestError(401, "The planning token or request origin is invalid.")
-        return self.send_json(200, planner.apply(self.read_json(MAX_DISPATCH_JSON_BYTES)))
+        payload = self.read_json(MAX_DISPATCH_JSON_BYTES)
+        result = self.server.simulation.sync_event(payload) if self.server.simulation else planner.apply(payload)
+        return self.send_json(200, result)
 
     def accept_optimization_result(self):
         planner = self.server.planning
@@ -265,8 +307,14 @@ class FleetHandler(BaseHTTPRequestHandler):
             raise RequestError(404, "Optimization result ingestion is disabled.")
         if not self.server.ingest.authorized(self.headers.get("Authorization", "")):
             raise RequestError(401, "The optimization result ingestion token is invalid.")
-        planner.accept(self.read_json(1024 * 1024))
-        return self.send_json(202, {"accepted": True})
+        payload = self.read_json(1024 * 1024)
+        if self.server.simulation_run:
+            if (not isinstance(payload, dict) or payload.get("runId") != self.server.simulation_run
+                    or not isinstance(payload.get("snapshot"), dict)
+                    or payload["snapshot"].get("runId") not in (None, self.server.simulation_run)):
+                raise RequestError(409, "The plan belongs to a different simulation run.")
+            payload["snapshot"]["runId"] = self.server.simulation_run
+        return self.send_json(202, {"accepted": planner.accept(payload)})
 
     def read_json(self, maximum=MAX_REQUEST_BYTES):
         if self.headers.get_content_type() != "application/json":
@@ -278,6 +326,7 @@ class FleetHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Send valid UTF-8 JSON.") from None
 
     def read_body(self, maximum=MAX_REQUEST_BYTES):
+        self._post_body_started = True
         transfer_encoding = self.headers.get("Transfer-Encoding", "").lower().strip()
         content_length = self.headers.get("Content-Length")
         if transfer_encoding:
@@ -328,14 +377,22 @@ _READ_DISPATCH = object()
 class FleetServer(ThreadingHTTPServer):
     def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000,
                  ingest_token=None, rule_config=None, dispatch_path=None, dispatch_token=None,
-                 planning=None, planning_token=None, geography_path=None):
+                 planning=None, planning_token=None, geography_path=None,
+                 simulation=None, simulation_run=None, simulation_publish=None):
         if dispatch_token is not None and not valid_token(dispatch_token):
             raise ValueError("FLEET_DISPATCH_TOKEN must contain at least 24 visible ASCII characters")
         if planning_token is not None and not valid_token(planning_token):
             raise ValueError("FLEET_OPTIMIZATION_TOKEN must contain at least 24 visible ASCII characters")
-        self.planning = planning
+        self.simulation = simulation
+        self.simulation_run = simulation_run_id(simulation_run) if simulation_run is not None else None
+        if self.simulation_run:
+            log_dir = Path(log_dir) / self.simulation_run
+            log_dir.mkdir(parents=True, exist_ok=True)
+        self.simulation_publish = simulation_publish
+        self.planning = simulation.planner if simulation else planning
         self.planning_auth = f"Bearer {planning_token}".encode("ascii") if planning_token is not None else None
         self.mode = mode
+        self.log_dir = Path(log_dir)
         self.refresh_ms = refresh_ms
         self.stale_ms = stale_ms
         options = intelligence_options(rule_config, offline_seconds=stale_ms / 1000)
@@ -343,10 +400,11 @@ class FleetServer(ThreadingHTTPServer):
             options["zones"] = _DEMO_ZONES
         self.geography_enabled = mode == "demo" or bool(geography_path)
         self.intelligence = DashboardIntelligence(
-            options, collect_dispatch=dispatch_path is not None, planning=planning, geography_path=geography_path,
+            options, collect_dispatch=dispatch_path is not None,
+            planning=None if simulation else planning, geography_path=geography_path,
         )
         self.ingest = LiveIngest(log_dir, ingest_token) if mode == "live" else None
-        self.source = DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms)
+        self.source = simulation or (DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms))
         self.dispatch = None
         self.dispatch_auth = f"Bearer {dispatch_token}".encode("ascii") if dispatch_token is not None else None
         self._dispatch_lock = threading.Lock()
@@ -362,22 +420,104 @@ class FleetServer(ThreadingHTTPServer):
     def fleet_response(self):
         with self._telemetry_lock:
             snapshot = self.source.snapshot()
-            now = time.time()
+            now = self._sample_clock(snapshot)
             quality = {key: value for key, value in snapshot.items() if key not in {"tracks", "orderedEvents"}}
             metadata = self.ingest.metadata() if self.ingest else {}
+            vehicles = self.intelligence.fleet(snapshot, now, self.stale_ms)
+            if self.simulation_run:
+                vehicles = [vehicle for vehicle in vehicles if vehicle.get("runId") == self.simulation_run]
+                wall_now = time.time()
+                for vehicle in vehicles:
+                    arrived = vehicle.get("receivedAt")
+                    vehicle["stale"] = not arrived or wall_now - parse_timestamp(arrived) >= self.stale_ms / 1000
             return {
                 "mode": self.mode,
                 "serverTime": timestamp_now(),
+                **({"simulationTime": iso_timestamp(now)} if self.simulation or self.simulation_run and vehicles else {}),
                 "refreshMs": self.refresh_ms,
                 "staleMs": self.stale_ms,
                 **quality,
                 **metadata,
-                "vehicles": self.intelligence.fleet(snapshot, now, self.stale_ms),
+                "vehicles": vehicles,
             }
+
+    def _hosted_simulation_clock(self, snapshot, planning):
+        stamps = []
+        if planning.get("runId") == self.simulation_run and planning.get("generatedAt") is not None:
+            try:
+                stamps.append(parse_timestamp(planning["generatedAt"]))
+            except ValueError:
+                pass
+        rows = snapshot.get("orderedEvents")
+        if rows is None:
+            rows = (point for track in snapshot["tracks"].values() for point in track)
+        latest = max(
+            (row.get("simulationTime", row["timestamp"]) for row in rows if row.get("runId") == self.simulation_run),
+            default=None,
+        )
+        if latest is not None:
+            stamps.append(parse_timestamp(latest))
+        return max(stamps, default=None)
+
+    def _sample_clock(self, snapshot):
+        if self.simulation:
+            return parse_timestamp(snapshot["simulationTime"])
+        if self.simulation_run:
+            planning = self.planning.view() if self.planning else {}
+            return self._hosted_simulation_clock(snapshot, planning) or 0
+        return time.time()
+
+    def simulation_response(self, authorized):
+        if not (self.simulation or self.simulation_run):
+            return {"enabled": False, "canWrite": False}
+        if not authorized or (self.simulation_run and self.planning_auth is None):
+            return {"enabled": True, "canWrite": False, "locked": True, "requiresToken": True}
+        if self.simulation:
+            return self.simulation.view()
+        planning = self.planning.view() if self.planning else {}
+        with self._telemetry_lock:
+            snapshot = self.source.snapshot()
+            clock = self._hosted_simulation_clock(snapshot, planning)
+            simulation_time = iso_timestamp(clock) if clock is not None else None
+        if planning.get("runId") != self.simulation_run:
+            return {"enabled": True, "canWrite": False, "waiting": True, "runId": self.simulation_run,
+                    "simulationTime": simulation_time}
+        vehicles = [vehicle for vehicle in self.fleet_response()["vehicles"] if vehicle.get("runId") == self.simulation_run]
+        retained = snapshot["tracks"]
+        tracks = {}
+        for vehicle in vehicles:
+            identifier = vehicle["vehicleId"]
+            tracks[identifier] = [
+                public_point(row) for row in retained.get(identifier, ())
+                if row.get("runId") == self.simulation_run
+            ][-200:]
+        return {
+            "enabled": True, "canWrite": self.simulation_publish is not None and simulation_time is not None, "canControlTime": False,
+            "runId": self.simulation_run, "simulationTime": simulation_time, "vehicles": vehicles,
+            "orders": list(planning.get("execution", {}).values()),
+            "events": planning.get("eventHistory", []), "planning": planning, "tracks": tracks,
+        }
+
+    def simulation_operation(self, payload):
+        if self.simulation:
+            return 200, self.simulation.command(payload)
+        if self.simulation_publish is None or self.planning_auth is None:
+            raise RequestError(405, "This connection has no writable simulation instance.")
+        if simulation_command(payload) != "event":
+            raise RequestError(405, "Hosted simulation time is controlled by the simulator service.")
+        planning = self.planning.view()
+        if planning.get("runId") != self.simulation_run:
+            raise RequestError(409, "Wait for the first plan from this simulation run.")
+        with self._telemetry_lock:
+            clock = self._hosted_simulation_clock(self.source.snapshot(), planning)
+        if clock is None:
+            raise RequestError(409, "Wait for the first simulation timestamp.")
+        return 202, self.simulation_publish.submit(payload.get("event"), iso_timestamp(clock))
 
     def intelligence_response(self):
         with self._telemetry_lock:
-            return self.intelligence.snapshot(self.source.snapshot(), time.time())
+            snapshot = self.source.snapshot()
+            return self.intelligence.snapshot(snapshot, self._sample_clock(snapshot))
 
     def add_geography(self, payload):
         with self._telemetry_lock:
@@ -389,7 +529,7 @@ class FleetServer(ThreadingHTTPServer):
             snapshot = self.source.snapshot()
             points = snapshot["tracks"].get(vehicle_id)
             if points and trusted:
-                return self.intelligence.track(snapshot, vehicle_id, time.time())
+                return self.intelligence.track(snapshot, vehicle_id, self._sample_clock(snapshot))
             return points
 
     def _sync_dispatch(self):
@@ -430,16 +570,28 @@ class FleetServer(ThreadingHTTPServer):
                     reporting_error = True
 
     def serve_forever(self, poll_interval=0.5):
-        if self.dispatch is None:
-            return super().serve_forever(poll_interval)
         stop = threading.Event()
-        monitor = threading.Thread(target=self._monitor_dispatch, args=(stop,), daemon=True)
-        monitor.start()
+        workers = []
+        if self.dispatch is not None:
+            workers.append(threading.Thread(target=self._monitor_dispatch, args=(stop,), daemon=True))
+        if self.simulation is not None:
+            workers.append(threading.Thread(target=self._monitor_simulation, args=(stop,), daemon=True))
+        for worker in workers:
+            worker.start()
         try:
             super().serve_forever(poll_interval)
         finally:
             stop.set()
-            monitor.join()
+            for worker in workers:
+                worker.join()
+
+    def _monitor_simulation(self, stop):
+        while not stop.wait(0.25):
+            try:
+                self.simulation.pump()
+            except (ValueError, OSError) as error:
+                self.simulation.command({"action": "configure", "paused": True})
+                print(f"FleetGuard simulation paused after {type(error).__name__}.", flush=True)
 
     def server_close(self):
         super().server_close()
@@ -475,6 +627,14 @@ def main():
     dispatch_db = Path(log_dir) / ("dispatch-demo.sqlite3" if mode == "demo" else "dispatch.sqlite3")
     dispatch_path = os.environ.get("FLEET_DISPATCH_DB") or dispatch_db
     dispatch_token = os.environ.get("FLEET_DISPATCH_TOKEN") or None
+    simulation = simulation_from_env() if mode == "demo" else None
+    planning = planning_from_env(default_mode="demo" if mode == "demo" else "off") if simulation is None else None
+    planning_token = os.environ.get("FLEET_OPTIMIZATION_TOKEN") or None
+    simulation_run = (os.environ.get("FLEET_SIMULATION_RUN_ID", "").strip() or None) if isinstance(planning, RemotePlanning) else None
+    simulation_publish = None
+    if simulation_run and planning_token and os.environ.get("FLEET_SIMULATION_WRITE") == "1":
+        from fleetguard.simulation_kafka import SimulationPublisher
+        simulation_publish = SimulationPublisher(os.environ, simulation_run)
     with FleetServer(
         integer_setting("PORT", 3000, 0, 65535),
         mode=mode,
@@ -485,13 +645,13 @@ def main():
         rule_config=os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON"),
         dispatch_path=dispatch_path if enabled else None,
         dispatch_token=dispatch_token if enabled else None,
-        planning=planning_from_env(default_mode="demo" if mode == "demo" else "off"),
-        planning_token=os.environ.get("FLEET_OPTIMIZATION_TOKEN") or None,
+        planning=planning, planning_token=planning_token,
+        simulation=simulation, simulation_run=simulation_run, simulation_publish=simulation_publish,
         geography_path=os.environ.get("FLEET_GEOGRAPHY_PATH") or None,
     ) as app:
         print(f"FleetGuard ({mode}): http://127.0.0.1:{app.server_port}", flush=True)
         if mode != "demo":
-            print(f"Reading telemetry logs from {Path(log_dir).resolve()}", flush=True)
+            print(f"Reading telemetry logs from {app.log_dir.resolve()}", flush=True)
         if mode == "live":
             print("Accepting telemetry at POST /api/telemetry", flush=True)
         try:

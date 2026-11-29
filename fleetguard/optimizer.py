@@ -7,14 +7,16 @@ from dataclasses import dataclass
 STRATEGIES = ("fastest_fixed", "eco_fixed", "fastest_dynamic", "eco_independent", "joint")
 _WEIGHT_DEFAULTS = {"fuel": 1.6, "vehicleHour": 18, "cargoWaitHour": 12, "transfer": 1, "planChange": 3}
 _METRIC_KEYS = (
-    "inboundFuelLiters", "repositionFuelLiters", "outboundFuelLiters", "movingFuelLiters", "idleFuelLiters",
-    "fuelLiters", "distanceKm", "emptyDistanceKm", "driveMinutes", "vehicleWaitMinutes", "cargoWaitMinutes",
+    "inboundFuelLiters", "inboundRepositionFuelLiters", "repositionFuelLiters", "outboundFuelLiters", "movingFuelLiters", "idleFuelLiters",
+    "fuelLiters", "distanceKm", "emptyDistanceKm", "inboundEmptyDistanceKm", "driveMinutes", "vehicleWaitMinutes", "cargoWaitMinutes",
     "waitMinutes", "handlingMinutes", "transfers", "planChanges", "totalCost",
 )
 _EPS = 1e-6
 _REASONS = {
     "inbound_unavailable": "The assigned inbound truck cannot start or continue its shipment from the specified origin.",
     "outbound_unavailable": "No eligible truck is available for onward pickup.",
+    "position_unroutable": "A fresh truck position is offsite. A verified road connection is required.",
+    "route_unavailable": "The required road candidates are unavailable.",
     "missing_route": "No route candidate covers a required movement.",
     "hgv_or_payload_restriction": "Road HGV eligibility or cargo restrictions exclude candidates.",
     "transfer_required": "The shipment requires an outbound vehicle different from its inbound truck.",
@@ -24,6 +26,7 @@ _REASONS = {
     "no_docks": "The transfer hub has no usable docks.",
     "deadline_exceeded": "Buffered delivery ETA exceeds the shipment deadline.",
     "transfer_slack_exceeded": "A slower inbound route would delay delivery on the same feasible connection.",
+    "execution_conflict": "A verified execution commitment conflicts with the current forecast or resource safety constraints.",
     "locked_conflict": "A locked movement or dock booking conflicts with current resources or deadline.",
     "search_limit": "Candidate budget reached. Feasibility and optimality beyond examined choices are unknown.",
     "joint_resource_conflict": "No complete schedule within the model satisfied all vehicle and hub constraints.",
@@ -40,7 +43,7 @@ class _Limit(Exception):
 
 @dataclass(frozen=True)
 class _Truck:
-    site: str
+    site: str | None
     at: float
     fuel: float | None
     current: str | None
@@ -60,6 +63,19 @@ class _Inbound:
     drive: float = 0
     moving_fuel: float = 0
     idle_fuel: float = 0
+    reposition: dict | None = None
+    reposition_depart: float | None = None
+    origin_arrive: float | None = None
+    reposition_fraction: float = 1
+    completed: bool = False
+
+    @property
+    def reposition_fuel(self):
+        return self.reposition["fuelLiters"] * self.reposition_fraction if self.reposition else 0
+
+    @property
+    def reposition_distance(self):
+        return self.reposition["distanceKm"] * self.reposition_fraction if self.reposition else 0
 
     @property
     def wait(self):
@@ -150,7 +166,10 @@ class _Search:
             raise OptimizationError("Unknown scenario or optimization strategy")
         self.strategy = strategy
         self.now = _timestamp(scenario.get("now"), "now")
-        self.shipments = _indexed(scenario.get("shipments"), "shipments", 8)
+        shipments = _indexed(scenario.get("shipments"), "shipments", 200, allow_empty=True)
+        self.shipments = {key: row for key, row in shipments.items() if row.get("status") not in ("cancelled", "delivered")}
+        if len(self.shipments) > 8:
+            raise OptimizationError("The search supports up to eight active shipments")
         self.vehicles = _indexed(scenario.get("vehicles"), "vehicles", 40)
         self.hubs = _indexed(scenario.get("hubs"), "hubs", 10)
         self.docks = {}
@@ -200,15 +219,15 @@ class _Search:
                 hub[duration] = _number(hub.get(duration), f"hub.{duration}", minimum=_EPS)
                 hub[release] = _timestamp(hub[release], f"hub.{release}") if hub.get(release) is not None else self.now
             for dock_id, dock in _indexed(hub.get("docks"), "docks", 32, allow_empty=True).items():
+                key = (hub_id, dock_id)
+                role = dock.get("role", "both")
+                if role not in ("load", "unload", "both"):
+                    raise OptimizationError("Dock role must be load, unload, or both")
+                self.dock_rules[key] = (role, _number(
+                    dock.get("handlingMinutes"), "dock.handlingMinutes", minimum=_EPS, optional=True,
+                ))
                 if dock.get("available", True) is True:
-                    key = (hub_id, dock_id)
-                    role = dock.get("role", "both")
-                    if role not in ("load", "unload", "both"):
-                        raise OptimizationError("Dock role must be load, unload, or both")
                     self.docks[key] = _timestamp(dock.get("availableAt", self.now), "dock.availableAt")
-                    self.dock_rules[key] = (role, _number(
-                        dock.get("handlingMinutes"), "dock.handlingMinutes", minimum=_EPS, optional=True,
-                    ))
 
     def _dock_duration(self, hub, dock, activity):
         _, duration = self.dock_rules[hub, dock]
@@ -216,11 +235,16 @@ class _Search:
 
     def _load_shipments(self):
         for shipment in self.shipments.values():
-            for field in ("originId", "hubId", "destinationId", "inboundVehicleId"):
+            for field in ("originId", "destinationId"):
                 _identifier(shipment.get(field), f"shipment.{field}")
-            if shipment["hubId"] not in self.hubs or shipment["inboundVehicleId"] not in self.vehicles:
-                raise OptimizationError("Shipment hub or inbound vehicle is unknown")
-            if len({shipment[key] for key in ("originId", "hubId", "destinationId")}) != 3:
+            for field, allowed in (("hubId", self.hubs), ("inboundVehicleId", self.vehicles)):
+                value = shipment.get(field)
+                if value is not None and _identifier(value, f"shipment.{field}") not in allowed:
+                    raise OptimizationError("Shipment hub or inbound vehicle is unknown")
+                shipment[field] = value
+            if shipment["originId"] == shipment["destinationId"] or shipment["hubId"] in (
+                shipment["originId"], shipment["destinationId"],
+            ):
                 raise OptimizationError("Shipment origin, hub and destination must be distinct")
             shipment["cargoKg"] = _number(shipment.get("cargoKg"), "shipment.cargoKg", minimum=_EPS)
             shipment["priority"] = _number(shipment.get("priority", 0), "shipment.priority")
@@ -231,7 +255,8 @@ class _Search:
             started = shipment["inboundStartedAt"]
             if started is not None and shipment["cargoReadyAt"] is None:
                 route_id = _identifier(shipment.get("inboundRouteId"), "shipment.inboundRouteId")
-                if route_id not in self.routes or started > self.now or started < shipment["releaseAt"]:
+                if (route_id not in self.routes or started > self.now or started < shipment["releaseAt"]
+                    or shipment["inboundVehicleId"] is None or shipment["hubId"] is None):
                     raise OptimizationError("An in-progress shipment needs an existing route and past actual start time")
             shipment["inboundDelayMinutes"] = _number(shipment.get("inboundDelayMinutes", 0), "shipment.inboundDelayMinutes")
             shipment["requiresTransfer"] = shipment.get("requiresTransfer", False)
@@ -244,6 +269,11 @@ class _Search:
         self.trucks = {}
         for truck_id, truck in self.vehicles.items():
             site = _identifier(truck.get("siteId"), "vehicle.siteId")
+            position = truck.get("position")
+            if isinstance(position, dict) and "siteId" in position:
+                site = position["siteId"]
+                if site is not None:
+                    _identifier(site, "vehicle.position.siteId")
             capacity = _number(truck.get("tankLiters"), "vehicle.tankLiters", minimum=_EPS)
             percent = _number(truck.get("fuelPercent"), "vehicle.fuelPercent", maximum=100, optional=True)
             truck["reserveLiters"] = _number(truck.get("reserveLiters"), "vehicle.reserveLiters", maximum=capacity)
@@ -265,6 +295,9 @@ class _Search:
         return None
 
     def routes_for(self, shipment, start, end, *, empty=False, required_id=None):
+        if start is None:
+            self.reject(shipment, "position_unroutable")
+            return []
         if start == end and empty:
             return [None]
         options = self.pairs.get((start, end), ())
@@ -273,8 +306,12 @@ class _Search:
         if not options:
             self.reject(shipment, "missing_route")
             return []
+        open_options = [route for route in options if route.get("available", True) is True or required_id is not None]
+        if not open_options:
+            self.reject(shipment, "route_unavailable")
+            return []
         cargo = 0 if empty else shipment["cargoKg"]
-        allowed = [item for item in options if item.get("hgvAllowed") is True and
+        allowed = [item for item in open_options if item.get("hgvAllowed") is True and
                    (item["maxCargoKg"] is None or item["maxCargoKg"] >= cargo)]
         if not allowed:
             self.reject(shipment, "hgv_or_payload_restriction")
@@ -294,47 +331,87 @@ class _Search:
         return max(0, result)
 
 
-    def inbound(self, shipment, truck, route, hub, dock, calendars):
+    def inbound(self, shipment, truck, route, hub, dock, calendars, reposition=None):
         vehicle = shipment["inboundVehicleId"]
+        execution = shipment.get("_execution", {})
+        empty_start = execution.get("inbound_reposition_departed")
+        empty_end = execution.get("inbound_reposition_arrived")
+        loaded_end = execution.get("inbound_arrived")
+        unload_start = execution.get("unload_started")
+        started = shipment["inboundStartedAt"]
         if route is None:
-            return _Inbound(vehicle, None, None, None, None, None, shipment["cargoReadyAt"])
+            completed = execution.get("cargo_ready")
+            return _Inbound(
+                vehicle, self.routes.get(shipment.get("inboundRouteId")) if completed else None,
+                started if completed else None, loaded_end["at"] if loaded_end else None,
+                unload_start.get("dockId") if unload_start else None, unload_start["at"] if unload_start else None,
+                shipment["cargoReadyAt"], reposition=self.routes.get(empty_start.get("routeId")) if empty_start else None,
+                reposition_depart=empty_start["at"] if empty_start else None, origin_arrive=empty_end["at"] if empty_end else None,
+                reposition_fraction=0, completed=True,
+            )
         resource = self.vehicles[vehicle]
         if resource["payloadKg"] < shipment["cargoKg"]:
             return self.reject(shipment, "payload_exceeded")
-        started = shipment["inboundStartedAt"]
         if truck.current not in (None, shipment["id"]):
             return self.reject(shipment, "inbound_unavailable")
+        reposition_depart = origin_arrive = None
+        reposition_fraction = 1
         if started is None:
-            if truck.site != shipment["originId"] or resource.get("available") is not True:
-                return self.reject(shipment, "inbound_unavailable")
-            depart = max(self.now, truck.at, shipment["releaseAt"])
+            if resource.get("available") is not True:
+                return self.reject(shipment, "execution_conflict" if empty_start else "inbound_unavailable")
+            earliest = max(self.now, truck.at)
+            travel = _duration(reposition)
+            if empty_start:
+                reposition_depart = empty_start["at"]
+                origin_arrive = empty_end["at"] if empty_end else max(self.now, reposition_depart + travel)
+                reposition_fraction = 0 if empty_end or not travel else max(0, min(1, (reposition_depart + travel - self.now) / travel))
+                earliest = max(earliest, origin_arrive)
+            elif reposition is not None:
+                reposition_depart = max(earliest, shipment["releaseAt"] - travel)
+                origin_arrive = reposition_depart + travel
+                earliest = max(earliest, origin_arrive)
+            depart = max(earliest, shipment["releaseAt"])
         else:
             if truck.scheduled and truck.at > started + _EPS:
                 return self.reject(shipment, "inbound_unavailable")
             depart = started
+            if empty_start:
+                reposition = self.routes.get(empty_start.get("routeId"))
+                reposition_depart = empty_start["at"]
+                origin_arrive = empty_end["at"] if empty_end else None
+                reposition_fraction = 0
         duration = _duration(route) + 60 * shipment["inboundDelayMinutes"]
-        arrive = max(self.now, depart + duration)
+        arrive = loaded_end["at"] if loaded_end else max(self.now, depart + duration)
         hub_settings = self.hubs[hub]
         unload_duration = self._dock_duration(hub, dock, "unload")
-        unload = _dock_slot(
-            calendars, (hub, dock), max(arrive, self.docks[hub, dock], hub_settings["unloadAvailableAt"]), unload_duration,
+        if unload_start:
+            unload = unload_start["at"]
+            if _dock_slot(calendars, (hub, dock), unload, unload_duration) > unload + _EPS:
+                return self.reject(shipment, "execution_conflict")
+        else:
+            unload = _dock_slot(
+                calendars, (hub, dock), max(self.now, arrive, self.docks[hub, dock], hub_settings["unloadAvailableAt"]), unload_duration,
+            )
+        ready = max(self.now, unload + unload_duration)
+        fraction = 0 if loaded_end else (
+            1 if started is None else max(0, min(1, (depart + _duration(route) - self.now) / _duration(route)))
         )
-        ready = unload + unload_duration
-        fraction = 1 if started is None else max(0, min(1, (depart + _duration(route) - self.now) / _duration(route)))
         fuel = route["fuelLiters"] * fraction
-        idle = self.idle_rate * (unload - arrive) / 3600
-        if self.reserve(shipment, vehicle, truck, fuel + idle) is None:
+        idle = self.idle_rate * max(0, (unload - max(arrive, self.now))) / 3600
+        empty_fuel = reposition["fuelLiters"] * reposition_fraction if reposition else 0
+        if self.reserve(shipment, vehicle, truck, fuel + idle + empty_fuel) is None:
             return None
         return _Inbound(vehicle, route, depart, arrive, dock, unload, ready,
-                        route["distanceKm"] * fraction, (arrive - max(depart, self.now)) / 60, fuel, idle)
+                        route["distanceKm"] * fraction, max(0, (arrive - max(depart, self.now))) / 60, fuel, idle,
+                        reposition, reposition_depart, origin_arrive, reposition_fraction)
 
     @staticmethod
     def inbound_truck(shipment, trucks, inbound):
         updated = trucks.copy()
-        if inbound.route is not None:
+        if inbound.route is not None and not inbound.completed:
             truck = trucks[inbound.vehicle]
             updated[inbound.vehicle] = _Truck(
-                shipment["hubId"], inbound.ready, truck.fuel - inbound.moving_fuel - inbound.idle_fuel, None, True,
+                shipment["hubId"], inbound.ready, truck.fuel - inbound.moving_fuel - inbound.idle_fuel - inbound.reposition_fuel, None, True,
             )
         return updated
 
@@ -344,14 +421,23 @@ class _Search:
         dock_reservations = []
         vehicle_reservations = []
         if inbound.dock is not None:
-            calendars = _book(calendars, (hub, inbound.dock), inbound.unload_start, inbound.ready)
+            if not inbound.completed:
+                calendars = _book(calendars, (hub, inbound.dock), inbound.unload_start, inbound.ready)
             dock_reservations.append(_dock_use(hub, inbound.dock, inbound.unload_start, inbound.ready, "unload"))
+            start_site = inbound.reposition["fromId"] if inbound.reposition else shipment["originId"]
             vehicle_reservations.append(_reservation(
-                inbound.vehicle, shipment["originId"], hub, inbound.depart, inbound.ready,
-                inbound.moving_fuel + inbound.idle_fuel,
+                inbound.vehicle, start_site, hub, inbound.reposition_depart if inbound.reposition else inbound.depart,
+                inbound.ready, inbound.moving_fuel + inbound.idle_fuel + inbound.reposition_fuel,
             ))
         pickup = moved_trucks[truck_id]
         resource = self.vehicles[truck_id]
+        execution = shipment.get("_execution", {})
+        empty_start = execution.get("reposition_departed")
+        empty_end = execution.get("reposition_arrived")
+        fixed_load = execution.get("load_started")
+        departed = execution.get("outbound_departed")
+        if empty_start and empty_start["vehicleId"] != truck_id:
+            empty_start = empty_end = None
         if resource.get("available") is not True or pickup.current not in (None, shipment["id"]):
             return self.reject(shipment, "outbound_unavailable", record=record)
         if resource["payloadKg"] < shipment["cargoKg"]:
@@ -364,19 +450,38 @@ class _Search:
         travel = _duration(reposition)
         hub_settings = self.hubs[hub]
         load_seconds = self._dock_duration(hub, load_dock, "load")
-        load = _dock_slot(calendars, (hub, load_dock), max(
-            ready + travel + buffer, inbound.ready, self.docks[hub, load_dock], hub_settings["loadAvailableAt"],
-        ), load_seconds)
+        if fixed_load:
+            load = fixed_load["at"]
+            if _dock_slot(calendars, (hub, load_dock), load, load_seconds) > load + _EPS:
+                return self.reject(shipment, "execution_conflict", record=record)
+        else:
+            meetup = ready + travel + buffer
+            if empty_start:
+                meetup = empty_end["at"] if empty_end else max(self.now, empty_start["at"] + travel)
+            load = _dock_slot(calendars, (hub, load_dock), max(
+                ready, meetup, inbound.ready, self.docks[hub, load_dock], hub_settings["loadAvailableAt"],
+            ), load_seconds)
         dispatch = ready if self.strategy.endswith("_fixed") or not switched else max(ready, load - travel - buffer)
         hub_arrival = dispatch + travel
+        if empty_start:
+            dispatch = empty_start["at"]
+            hub_arrival = empty_end["at"] if empty_end else max(self.now, dispatch + travel)
+        if fixed_load and not empty_start:
+            dispatch = hub_arrival = fixed_load["at"]
         end_load = load + load_seconds
-        delivery = end_load + _duration(route)
+        outbound_depart = departed["at"] if departed else max(self.now, end_load)
+        delivery = max(self.now, outbound_depart + _duration(route))
+        empty_fraction = 1
+        if empty_start:
+            empty_fraction = 0 if empty_end or not travel else max(0, min(1, (dispatch + travel - self.now) / travel))
+        outbound_fraction = 1 if not departed else max(0, min(1, (delivery - self.now) / _duration(route)))
         if delivery > shipment["deadlineAt"] + _EPS:
             return self.reject(shipment, "deadline_exceeded", record=record)
-        empty_fuel = reposition["fuelLiters"] if reposition else 0
-        pickup_wait = (load - hub_arrival) / 60
+        empty_fuel = reposition["fuelLiters"] * empty_fraction if reposition else 0
+        pickup_wait = max(0, (load - max(hub_arrival, self.now))) / 60
         pickup_idle = self.idle_rate * pickup_wait / 60
-        onward_fuel = empty_fuel + route["fuelLiters"] + pickup_idle
+        delivery_fuel = route["fuelLiters"] * outbound_fraction
+        onward_fuel = empty_fuel + delivery_fuel + pickup_idle
         remaining = self.reserve(shipment, truck_id, pickup, onward_fuel, record=record)
         if remaining is None:
             return None
@@ -384,10 +489,13 @@ class _Search:
         vehicle_reservations.append(_reservation(truck_id, pickup.site, destination, dispatch, delivery, onward_fuel))
         calendars = _book(calendars, (hub, load_dock), load, end_load)
         participating = {truck_id: remaining}
-        if inbound.route is not None and inbound.vehicle != truck_id:
+        if inbound.route is not None and inbound.vehicle != truck_id and not inbound.completed:
             participating[inbound.vehicle] = moved_trucks[inbound.vehicle].fuel
         result = {
             "shipmentId": shipment["id"], "inboundVehicleId": inbound.vehicle, "outboundVehicleId": truck_id,
+            "originId": shipment["originId"], "hubId": hub, "destinationId": destination,
+            "inboundRepositionRouteId": inbound.reposition["id"] if inbound.reposition else None,
+            "inboundRepositionDepartAt": inbound.reposition_depart, "inboundOriginArriveAt": inbound.origin_arrive,
             "inboundRouteId": inbound.route["id"] if inbound.route else None,
             "repositionRouteId": reposition["id"] if reposition else None,
             "outboundRouteId": route["id"], "inboundDepartAt": inbound.depart, "hubArriveAt": inbound.arrive,
@@ -395,27 +503,33 @@ class _Search:
             "unloadEndAt": inbound.ready if inbound.dock is not None else None,
             "repositionDepartAt": dispatch, "outboundHubArriveAt": hub_arrival,
             "loadDockId": load_dock, "loadStartAt": load, "loadEndAt": end_load,
-            "outboundDepartAt": end_load, "arrivalAt": delivery, "deadlineAt": shipment["deadlineAt"],
+            "outboundDepartAt": outbound_depart, "arrivalAt": delivery, "deadlineAt": shipment["deadlineAt"],
             "slackMinutes": 0, "slackUsedMinutes": 0, "slackProtected": False,
             "bufferMinutesUsed": buffer / 60, "transferAllowed": switched, "switched": switched,
             "locked": False, "onTimeDelivery": True, "remainingFuelLiters": participating,
+            "executionProtected": bool(execution),
             "fuelReserveLiters": {vehicle: self.vehicles[vehicle]["reserveLiters"] for vehicle in participating},
             "estimateSources": sorted({item.get("estimateSource") or "unspecified"
-                                       for item in (inbound.route, reposition, route) if item is not None}),
-            "uncertaintyMinutes": sum(item["uncertaintyMinutes"] for item in (inbound.route, reposition, route) if item is not None),
+                                       for item in (inbound.reposition, inbound.route, reposition, route) if item is not None}),
+            "uncertaintyMinutes": sum(item["uncertaintyMinutes"] for item in (inbound.reposition, inbound.route, reposition, route) if item is not None),
             "vehicleReservations": vehicle_reservations, "dockReservations": dock_reservations,
         }
         cargo_wait = max(0, (load - inbound.ready) / 60)
-        fuel = inbound.moving_fuel + empty_fuel + route["fuelLiters"]
+        fuel = inbound.moving_fuel + inbound.reposition_fuel + empty_fuel + delivery_fuel
         idle = inbound.idle_fuel + pickup_idle
-        empty_distance = reposition["distanceKm"] if reposition else 0
+        empty_distance = reposition["distanceKm"] * empty_fraction if reposition else 0
         metrics = {
-            "inboundFuelLiters": inbound.moving_fuel, "repositionFuelLiters": empty_fuel, "outboundFuelLiters": route["fuelLiters"],
+            "inboundFuelLiters": inbound.moving_fuel, "inboundRepositionFuelLiters": inbound.reposition_fuel,
+            "repositionFuelLiters": empty_fuel, "outboundFuelLiters": delivery_fuel,
             "movingFuelLiters": fuel, "idleFuelLiters": idle, "fuelLiters": fuel + idle,
-            "distanceKm": inbound.distance + empty_distance + route["distanceKm"], "emptyDistanceKm": empty_distance,
-            "driveMinutes": inbound.drive + (travel + _duration(route)) / 60,
+            "distanceKm": inbound.distance + inbound.reposition_distance + empty_distance + route["distanceKm"] * outbound_fraction,
+            "emptyDistanceKm": empty_distance + inbound.reposition_distance, "inboundEmptyDistanceKm": inbound.reposition_distance,
+            "driveMinutes": inbound.drive + (
+                travel * empty_fraction + _duration(route) * outbound_fraction + _duration(inbound.reposition) * inbound.reposition_fraction
+            ) / 60,
             "vehicleWaitMinutes": inbound.wait + pickup_wait, "cargoWaitMinutes": cargo_wait,
-            "waitMinutes": inbound.wait + pickup_wait + cargo_wait, "handlingMinutes": inbound.handling + load_seconds / 60,
+            "waitMinutes": inbound.wait + pickup_wait + cargo_wait, "handlingMinutes": (0 if inbound.completed else inbound.handling)
+            + max(0, end_load - max(load, self.now)) / 60,
             "transfers": int(switched), "planChanges": self.plan_changed(result),
         }
         metrics["totalCost"] = _cost(metrics, self.weights)
@@ -427,7 +541,8 @@ class _Search:
         old = self.previous.get(current["shipmentId"])
         if not old:
             return 0
-        keys = ("inboundRouteId", "repositionRouteId", "outboundRouteId", "outboundVehicleId", "unloadDockId", "loadDockId")
+        keys = ("hubId", "inboundVehicleId", "inboundRepositionRouteId", "inboundRouteId", "repositionRouteId",
+                "outboundRouteId", "outboundVehicleId", "unloadDockId", "loadDockId")
         if any(current.get(key) != old.get(key) for key in keys):
             return 1
         return int(any(
@@ -436,67 +551,115 @@ class _Search:
         ))
 
     def candidates(self, shipment, trucks, calendars):
+        hubs = [shipment["hubId"]] if shipment["hubId"] else sorted(
+            hub for hub in self.hubs if hub not in (shipment["originId"], shipment["destinationId"])
+        )
+        inbound = [shipment["inboundVehicleId"]] if shipment["inboundVehicleId"] else sorted(trucks)
+        if shipment["cargoReadyAt"] is not None and not shipment["inboundVehicleId"]:
+            inbound = [None]
+        for hub in hubs:
+            for truck in inbound:
+                resolved = {**shipment, "hubId": hub, "inboundVehicleId": truck}
+                yield from self.assigned_candidates(resolved, trucks, calendars)
+
+    def assigned_candidates(self, shipment, trucks, calendars):
         hub = shipment["hubId"]
-        load_docks = sorted(dock for hub_id, dock in self.docks
-                            if hub_id == hub and self.dock_rules[hub_id, dock][0] in ("load", "both"))
-        unload_docks = [None] if shipment["cargoReadyAt"] is not None else sorted(
+        execution = shipment.get("_execution", {})
+        fixed_load = execution.get("load_started")
+        fixed_unload = execution.get("unload_started")
+        departed = execution.get("outbound_departed")
+        load_docks = [fixed_load["dockId"]] if fixed_load else sorted(
+            dock for hub_id, dock in self.docks if hub_id == hub and self.dock_rules[hub_id, dock][0] in ("load", "both")
+        )
+        unload_docks = [None] if shipment["cargoReadyAt"] is not None else [fixed_unload["dockId"]] if fixed_unload else sorted(
             dock for hub_id, dock in self.docks if hub_id == hub and self.dock_rules[hub_id, dock][0] in ("unload", "both")
         )
         if not load_docks or not unload_docks:
             self.reject(shipment, "no_docks")
             return
-        outbound_routes = self.routes_for(shipment, hub, shipment["destinationId"])
+        outbound_routes = self.routes_for(
+            shipment, hub, shipment["destinationId"], required_id=departed.get("routeId") if departed else None,
+        )
         inbound_routes = [None] if shipment["cargoReadyAt"] is not None else self.routes_for(
             shipment, shipment["originId"], hub,
             required_id=shipment.get("inboundRouteId") if shipment["inboundStartedAt"] is not None else None,
         )
         inbound_vehicle = shipment["inboundVehicleId"]
-        outbound_vehicles = (
-            [shipment.get("outboundVehicleId") or inbound_vehicle] if self.strategy.endswith("_fixed") else sorted(trucks)
-        )
+        committed = fixed_load or execution.get("reposition_departed")
+        if committed and (fixed_load or self.vehicles[committed["vehicleId"]].get("available") is True):
+            outbound_vehicles = [committed["vehicleId"]]
+        elif self.strategy.endswith("_fixed") and (shipment.get("outboundVehicleId") or inbound_vehicle):
+            outbound_vehicles = [shipment.get("outboundVehicleId") or inbound_vehicle]
+        else:
+            outbound_vehicles = sorted(trucks)
+        inbound_truck = trucks.get(inbound_vehicle)
+        inbound_empty = execution.get("inbound_reposition_departed")
+        if shipment["cargoReadyAt"] is not None or shipment["inboundStartedAt"] is not None:
+            repositioning = [None]
+        elif inbound_empty:
+            repositioning = [self.routes.get(inbound_empty.get("routeId"))]
+        else:
+            repositioning = self.routes_for(shipment, inbound_truck.site, shipment["originId"], empty=True)
         for unload_dock in unload_docks:
-            incoming_choices = [
-                choice for route in inbound_routes
-                if (choice := self.inbound(shipment, trucks[inbound_vehicle], route, hub, unload_dock, calendars)) is not None
-            ]
-            if not incoming_choices:
-                continue
-            fastest = incoming_choices[0]
-            for incoming in incoming_choices:
-                moved = self.inbound_truck(shipment, trucks, incoming)
-                for truck_id in outbound_vehicles:
-                    if shipment["requiresTransfer"] and truck_id == inbound_vehicle:
-                        self.reject(shipment, "transfer_required")
-                        continue
-                    if truck_id not in moved or self.vehicles[truck_id].get("available") is not True:
-                        self.reject(shipment, "outbound_unavailable")
-                        continue
-                    for reposition in self.routes_for(shipment, moved[truck_id].site, hub, empty=True):
-                        for onward in outbound_routes:
-                            for load_dock in load_docks:
-                                self.visit()
-                                option = self.plan(shipment, trucks, calendars, incoming, truck_id, reposition, onward, load_dock)
-                                if option is None:
-                                    continue
-                                result = option[0]
-                                if self.strategy != "joint" or incoming is fastest:
-                                    result["slackMinutes"] = result["metrics"]["cargoWaitMinutes"]
-                                else:
-                                    reference = self.plan(
-                                        shipment, trucks, calendars, fastest, truck_id, reposition, onward, load_dock, record=False,
+            for inbound_reposition in repositioning:
+                yield from self.connection_options(
+                    shipment, trucks, calendars, hub, unload_dock, load_docks, inbound_routes,
+                    inbound_truck, inbound_reposition, outbound_routes, outbound_vehicles,
+                )
+
+    def connection_options(self, shipment, trucks, calendars, hub, unload_dock, load_docks,
+                           inbound_routes, inbound_truck, inbound_reposition, outbound_routes, outbound_vehicles):
+        incoming_choices = [
+            choice for route in inbound_routes
+            if (choice := self.inbound(shipment, inbound_truck, route, hub, unload_dock, calendars, inbound_reposition)) is not None
+        ]
+        if not incoming_choices:
+            return
+        fastest = incoming_choices[0]
+        inbound_vehicle = shipment["inboundVehicleId"]
+        for incoming in incoming_choices:
+            moved = self.inbound_truck(shipment, trucks, incoming)
+            for truck_id in outbound_vehicles:
+                if shipment["requiresTransfer"] and truck_id == inbound_vehicle:
+                    self.reject(shipment, "transfer_required")
+                    continue
+                if truck_id not in moved or self.vehicles[truck_id].get("available") is not True:
+                    code = "execution_conflict" if shipment.get("_execution", {}).get("load_started") else "outbound_unavailable"
+                    self.reject(shipment, code)
+                    continue
+                empty = shipment.get("_execution", {}).get("reposition_departed")
+                if empty and empty["vehicleId"] == truck_id:
+                    options = [self.routes.get(empty.get("routeId"))]
+                elif shipment.get("_execution", {}).get("load_started"):
+                    options = [None]
+                else:
+                    options = self.routes_for(shipment, moved[truck_id].site, hub, empty=True)
+                for reposition in options:
+                    for onward in outbound_routes:
+                        for load_dock in load_docks:
+                            self.visit()
+                            option = self.plan(shipment, trucks, calendars, incoming, truck_id, reposition, onward, load_dock)
+                            if option is None:
+                                continue
+                            result = option[0]
+                            if self.strategy != "joint" or incoming is fastest:
+                                result["slackMinutes"] = result["metrics"]["cargoWaitMinutes"]
+                            else:
+                                reference = self.plan(
+                                    shipment, trucks, calendars, fastest, truck_id, reposition, onward, load_dock, record=False,
+                                )
+                                if reference is not None:
+                                    anchor = reference[0]
+                                    slower = incoming.ready > fastest.ready + _EPS
+                                    if slower and result["arrivalAt"] > anchor["arrivalAt"] + _EPS:
+                                        self.reject(shipment, "transfer_slack_exceeded")
+                                        continue
+                                    result["slackMinutes"] = max(0, (anchor["loadStartAt"] - fastest.ready) / 60)
+                                    result["slackUsedMinutes"] = min(
+                                        result["slackMinutes"], max(0, (incoming.ready - fastest.ready) / 60),
                                     )
-                                    if reference is not None:
-                                        anchor = reference[0]
-                                        slower = incoming.ready > fastest.ready + _EPS
-                                        if slower and result["arrivalAt"] > anchor["arrivalAt"] + _EPS:
-                                            self.reject(shipment, "transfer_slack_exceeded")
-                                            continue
-                                        result["slackMinutes"] = max(0, (anchor["loadStartAt"] - fastest.ready) / 60)
-                                        result["slackUsedMinutes"] = min(
-                                            result["slackMinutes"], max(0, (incoming.ready - fastest.ready) / 60),
-                                        )
-                                        result["slackProtected"] = slower and incoming.moving_fuel < fastest.moving_fuel - _EPS
-                                yield option
+                                    result["slackProtected"] = slower and incoming.moving_fuel < fastest.moving_fuel - _EPS
+                            yield option
 
 
     def locked_resources(self, locked):
@@ -517,7 +680,7 @@ class _Search:
                     return self.reject(shipment, "locked_conflict")
                 dock_bookings.extend((item["startAt"], identifier, item) for item in commitment["dockReservations"])
                 vehicle_uses.extend((item["startAt"], identifier, item) for item in commitment["vehicleReservations"])
-                metrics = {key: commitment["metrics"][key] for key in _METRIC_KEYS}
+                metrics = {key: commitment["metrics"].get(key, 0) for key in _METRIC_KEYS}
                 metrics["planChanges"] = 0
                 metrics["totalCost"] = _cost(metrics, self.weights)
                 plans.append({**commitment, "locked": True, "deadlineAt": shipment["deadlineAt"], "metrics": metrics})
@@ -570,6 +733,7 @@ class _Search:
         if shipment["cargoReadyAt"] is not None and shipment["cargoReadyAt"] > plan["loadStartAt"] + _EPS:
             return False
         legs = (
+            ("inboundRepositionRouteId", "inboundRepositionDepartAt", "inboundOriginArriveAt", 0, 0),
             ("inboundRouteId", "inboundDepartAt", "hubArriveAt", shipment["cargoKg"], shipment["inboundDelayMinutes"]),
             ("repositionRouteId", "repositionDepartAt", "outboundHubArriveAt", 0, 0),
             ("outboundRouteId", "outboundDepartAt", "arrivalAt", shipment["cargoKg"], 0),
@@ -579,7 +743,9 @@ class _Search:
             if route_id is None or plan[end] <= self.now:
                 continue
             route = self.routes.get(route_id)
-            if route is None or route.get("hgvAllowed") is not True:
+            if route is None or route.get("hgvAllowed") is not True or (
+                plan[start] >= self.now and route.get("available", True) is not True
+            ):
                 return False
             if route["maxCargoKg"] is not None and route["maxCargoKg"] < cargo:
                 return False
@@ -630,8 +796,17 @@ def solve(scenario, strategy="joint", locked=(), previous=()):
                 return
             if best is not None and _rank(plans)[0] > _rank(best)[0]:
                 return
-            for index, shipment in enumerate(remaining):
-                for plan, updated_trucks, updated_calendars in model.candidates(shipment, current_trucks, current_calendars):
+            # A feasible incumbent is most useful early under the bounded budget.
+            # Check tight delivery windows first, then low-cost local candidates.
+            ranked = sorted(enumerate(remaining), key=lambda pair: (
+                pair[1]["deadlineAt"], pair[1]["releaseAt"], -pair[1]["priority"], pair[1]["id"],
+            ))
+            for index, shipment in ranked:
+                options = sorted(
+                    model.candidates(shipment, current_trucks, current_calendars),
+                    key=lambda item: (item[0]["metrics"]["totalCost"], item[0]["arrivalAt"]),
+                )
+                for plan, updated_trucks, updated_calendars in options:
                     search(remaining[:index] + remaining[index + 1:], [*plans, plan], updated_trucks, updated_calendars)
 
         try:
@@ -662,7 +837,7 @@ def solve(scenario, strategy="joint", locked=(), previous=()):
     totals.update({
         "shipmentCount": len(model.shipments),
         "onTimeDeliveries": len(plan_set),
-        "onTimeRatePct": 100 if feasible else None,
+        "onTimeRatePct": 100 if feasible and model.shipments else None,
     })
     diagnostic_keys = {item for item in model.reasons if not feasible or item[1] == "search_limit"}
     diagnostics = [

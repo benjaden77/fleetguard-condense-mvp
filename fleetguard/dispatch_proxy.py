@@ -6,6 +6,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from .simulation_runtime import SIMULATION_PATH
 
 
 DISPATCH_READ_PATH = "/api/dispatch"
@@ -80,8 +81,8 @@ def forward_dispatch(handler, base, target, *, timeout):
         handler.close_connection = True
         return _error(400, "The request path is invalid.")
     if not (
-        (handler.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH})
-        or (handler.command == "POST" and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS))
+        (handler.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH, SIMULATION_PATH})
+        or (handler.command == "POST" and (is_dispatch_write(target.path) or target.path in {OPTIMIZATION_EVENTS, SIMULATION_PATH}))
     ):
         return _error(405, "This dispatch or planning request is unsupported.")
 

@@ -12,6 +12,7 @@ _TIMESTAMP = re.compile(
 )
 _INVALID_ID = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 _INVALID_UNICODE = re.compile(r"[\ud800-\udfff]")
+_SIM_ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
 # Source names describe the units used by the simulator and the canonical event.
@@ -60,12 +61,46 @@ def _finite_number(value):
         return False
 
 
+def _simulation_fields(record):
+    result = {}
+    for canonical, raw in (
+        ("runId", "run_id"), ("eventId", "event_id"), ("currentOrder", "current_order"),
+        ("executionStage", "execution_stage"), ("routeId", "route_id"),
+        ("currentSiteId", "current_site_id"), ("dataSource", "data_source"),
+    ):
+        alternate = {"currentOrder": "shipment_id", "executionStage": "sim_state"}.get(canonical)
+        value = _coalesce(_coalesce(record.get(canonical), record.get(raw)), record.get(alternate))
+        if isinstance(value, str) and _SIM_ID.fullmatch(value):
+            result[canonical] = value
+    for canonical, raw in (("sequence", "sequence"), ("acceptedPlanRevision", "accepted_plan_revision")):
+        value = _coalesce(record.get(canonical), record.get(raw))
+        if canonical == "acceptedPlanRevision":
+            value = _coalesce(value, record.get("plan_revision"))
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            result[canonical] = value
+    for canonical, raw in (("simulationTime", "simulation_time"), ("emittedAt", "emitted_at"), ("receivedAt", "received_at")):
+        value = _coalesce(record.get(canonical), record.get(raw))
+        if value is not None:
+            try:
+                result[canonical] = iso_timestamp(parse_timestamp(value))
+            except ValueError:
+                pass
+    for canonical, raw, maximum in (("routeProgressPct", "route_progress_pct", 100), ("cargoKg", "cargo_kg", 100000)):
+        value = _coalesce(record.get(canonical), record.get(raw))
+        if canonical == "cargoKg":
+            value = _coalesce(value, record.get("load_kg"))
+        if _finite_number(value) and 0 <= value <= maximum:
+            result[canonical] = value
+    return result
+
+
 def normalize_event(record):
     if not isinstance(record, dict):
         return None
     if record.get("event_type", "fleet_telemetry") != "fleet_telemetry":
         return None
-    if record.get("schema_version", "1.0") != "1.0":
+    schema = record.get("schema_version", "1.0")
+    if schema not in ("1.0", "3.2"):
         return None
 
     gps = record.get("gps")
@@ -130,6 +165,13 @@ def normalize_event(record):
             reading = _coalesce(reading, gps.get(source))
         if _finite_number(reading) and minimum <= reading and (maximum is None or reading <= maximum):
             event[target] = reading
+    if schema == "3.2" or "runId" in record or "run_id" in record:
+        simulation = _simulation_fields(record)
+        if not {"runId", "eventId", "sequence", "simulationTime"} <= simulation.keys():
+            return None
+        if simulation["simulationTime"] != timestamp:
+            return None
+        event.update(simulation)
     return event
 
 

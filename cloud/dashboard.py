@@ -18,7 +18,7 @@ from confluent_kafka import Consumer, KafkaException
 
 from fleetguard.kafka_security import kafka_connection_settings
 from fleetguard.public_mount import mounted_target, public_asset, public_base_path
-from fleetguard.dispatch_proxy import (DISPATCH_READ_PATH, OPTIMIZATION_EVENTS, OPTIMIZATION_PATH,
+from fleetguard.dispatch_proxy import (DISPATCH_READ_PATH, OPTIMIZATION_EVENTS, OPTIMIZATION_PATH, SIMULATION_PATH,
                                        forward_dispatch, is_dispatch_write)
 
 
@@ -84,7 +84,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        if self.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
+        if self.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH, SIMULATION_PATH}:
             return self.serve_dispatch(target)
 
         if path == "/healthz":
@@ -163,7 +163,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             target, redirect = mounted_target(self.path, getattr(self.server, "public_base_path", ""))
         except ValueError:
             return self.send_error(400)
-        if redirect is None and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS):
+        if redirect is None and (is_dispatch_write(target.path) or target.path in {OPTIMIZATION_EVENTS, SIMULATION_PATH}):
             return self.serve_dispatch(target)
         self.send_error(405)
 
@@ -305,6 +305,7 @@ def consume(consumer, process, token):
 
     topic = required("KAFKA_INPUT_TOPIC")
     plan_topic = os.environ.get("KAFKA_OPTIMIZATION_RESULT_TOPIC", "").strip()
+    run_id = os.environ.get("FLEET_SIMULATION_RUN_ID", "").strip()
     if plan_topic == topic:
         raise RuntimeError("Optimization result and telemetry topics must be distinct")
     topics = [topic, plan_topic] if plan_topic else [topic]
@@ -355,6 +356,8 @@ def consume(consumer, process, token):
 
         except (ValueError, TypeError, AttributeError):
             valid = False
+        if run_id and valid:
+            valid = event.get("runId") == run_id
 
         if not valid:
 

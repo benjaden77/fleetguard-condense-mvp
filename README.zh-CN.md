@@ -1,8 +1,12 @@
-# FleetGuard 3.1
+# FleetGuard
 
 [English](README.md) · **简体中文**
 
 FleetGuard 将可信定位、车辆运营监控、调度和燃油感知联运规划集中在同一工作台。3.1 从已发布的 [v3.0](https://github.com/benjaden77/fleetguard-condense-mvp/tree/v3.0) 延伸，应用界面统一使用英文。
+
+## 试用 v3.2 仿真候选版本
+
+统一场景连接五车仿真、联合规划和执行反馈。[v3.2 执行方案与 48 项验收台账](docs/V3.2-EXECUTION.zh-CN.md)包含本地启动、复现实验和 Condense 隔离部署步骤。[v3.1 仍可按原版本下载](https://github.com/benjaden77/fleetguard-condense-mvp/tree/v3.1)。
 
 ## 本地启动
 

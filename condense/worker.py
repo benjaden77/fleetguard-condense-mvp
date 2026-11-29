@@ -15,7 +15,8 @@ from fleetguard.intelligence import FleetIntelligence
 from fleetguard.kafka_security import kafka_connection_settings
 from fleetguard.planning import PlanningError, RemotePlanning, planning_from_env
 from fleetguard.settings import intelligence_options
-from fleetguard.telemetry import normalize_event
+from fleetguard.simulation_runtime import simulation_planner, simulation_run_id, simulation_scenario
+from fleetguard.telemetry import iso_timestamp, normalize_event
 
 
 class WorkerError(Exception):
@@ -95,12 +96,21 @@ def run():
     if bool(business_topic) != bool(optimization_topic):
         raise WorkerError("Set both optimization input and result topics.")
     stream = None
+    simulation_mode = os.environ.get("FLEET_OPTIMIZATION_MODE", "").strip() == "simulation"
+    run_id = None
+    if simulation_mode and not business_topic:
+        raise WorkerError("Simulation requires both optimization Kafka topics.")
     if business_topic:
         try:
-            planner = planning_from_env()
+            if simulation_mode:
+                run_id = simulation_run_id(required("FLEET_SIMULATION_RUN_ID").strip())
+                planner = simulation_planner(simulation_scenario(os.environ), os.environ,
+                                             os.environ.get("FLEET_OPTIMIZATION_STATE_PATH"))
+            else:
+                planner = planning_from_env()
             if planner is None or isinstance(planner, RemotePlanning):
                 raise PlanningError("Worker optimization mode must be demo or live.")
-            stream = PlanningStream(planner, optimization_topic)
+            stream = PlanningStream(planner, optimization_topic, run_id=run_id)
         except (PlanningError, OSError, ValueError) as error:
             raise WorkerError(str(error)) from None
 
@@ -124,7 +134,7 @@ def run():
             raise WorkerError(str(error)) from None
     elif destinations.events is not None or destinations.quality is not None:
         raise WorkerError("Kafka events and quality topics require FLEET_INTELLIGENCE_ENABLED=1.")
-    clock = os.environ.get("FLEET_INTELLIGENCE_CLOCK", "wall").strip().lower()
+    clock = "event" if run_id else os.environ.get("FLEET_INTELLIGENCE_CLOCK", "wall").strip().lower()
     if clock not in {"wall", "event"}:
         raise WorkerError("FLEET_INTELLIGENCE_CLOCK must be wall or event.")
 
@@ -181,9 +191,12 @@ def run():
                     event = None
             else:
                 event = telemetry_from(message.value())
-                if event is None:
+                if event is None or (run_id and event.get("runId") != run_id):
+                    event = None
                     routes = invalid_route(destinations, message.topic(), message.partition(), message.offset())
                 else:
+                    if run_id:
+                        event["receivedAt"] = iso_timestamp(time())
                     def observe(telemetry, quality):
                         return stream.observe(telemetry, quality, tick_at)
                     routes = telemetry_routes(event, destinations, intelligence, observe=observe if stream else None)

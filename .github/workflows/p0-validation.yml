@@ -2,11 +2,14 @@ name: Validate FleetGuard P0
 
 on:
   push:
+    branches:
+      - codex/fleetguard-unified-simulation
     tags:
       - v2.0
       - v2.1
       - v3.0
       - v3.1
+      - v3.2
   workflow_dispatch:
 
 permissions:
@@ -41,5 +44,7 @@ jobs:
               raise SystemExit("Untranslated application source: " + ", ".join(unexpected))
       - run: python -m scripts.benchmark --json
       - run: python -m scripts.verify_optimization_stream
+      - run: python -m scripts.verify_simulation_stream
       - run: docker build -f condense/Dockerfile -t fleetguard-transform:validation .
       - run: docker build -f cloud/Dockerfile -t fleetguard-dashboard:validation .
+      - run: docker build -f condense/simulator/Dockerfile -t fleetguard-simulator:validation .

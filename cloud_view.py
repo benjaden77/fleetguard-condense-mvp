@@ -16,6 +16,7 @@ from fleetguard.dispatch_proxy import (
     DISPATCH_READ_PATH,
     OPTIMIZATION_EVENTS,
     OPTIMIZATION_PATH,
+    SIMULATION_PATH,
     forward_dispatch,
     is_dispatch_write,
     is_https_dispatch_base,
@@ -69,6 +70,8 @@ class FleetGuardHandler(BaseHTTPRequestHandler):
         if not is_https_dispatch_base(CLOUD_URL):
             return self.send_json(503, {"error": "Dispatch and planning require a configured HTTPS cloud address."})
         status, body = forward_dispatch(self, CLOUD_URL, target, timeout=8)
+        if status in (404, 405) and target.path == SIMULATION_PATH and self.command == "GET":
+            return self.send_json(200, {"enabled": False, "canWrite": False})
         if 200 <= status < 300 and target.path in {OPTIMIZATION_PATH, OPTIMIZATION_EVENTS}:
             return self.send_json(status, localize_legacy_planning_view(json.loads(body)))
         return self.send_raw_json(status, body)
@@ -87,7 +90,7 @@ class FleetGuardHandler(BaseHTTPRequestHandler):
             return
 
         path = target.path
-        if self.command == "GET" and path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
+        if self.command == "GET" and path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH, SIMULATION_PATH}:
             return self.serve_dispatch(target)
 
         # Local service health check.
@@ -189,7 +192,7 @@ class FleetGuardHandler(BaseHTTPRequestHandler):
             target, redirect = mounted_target(self.path, getattr(self.server, "public_base_path", ""))
         except ValueError:
             return self.send_json(400, {"error": "The request path is invalid."})
-        if redirect is None and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS):
+        if redirect is None and (is_dispatch_write(target.path) or target.path in {OPTIMIZATION_EVENTS, SIMULATION_PATH}):
             return self.serve_dispatch(target)
         self.send_json(405, {"error": "This write endpoint is unavailable."})
 

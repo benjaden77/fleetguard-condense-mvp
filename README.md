@@ -1,8 +1,12 @@
-# FleetGuard 3.1
+# FleetGuard
 
 **English** · [简体中文](README.zh-CN.md)
 
 FleetGuard is a fleet control center for trusted vehicle tracking, dispatch, and fuel-aware intermodal planning. Version 3.1 extends the published [v3.0](https://github.com/benjaden77/fleetguard-condense-mvp/tree/v3.0) release and uses English throughout the application.
+
+## Try the v3.2 simulation candidate
+
+The unified scenario connects five simulated trucks, joint planning, and execution feedback. Follow the [v3.2 execution and deployment plan](docs/V3.2-EXECUTION.md) to start it or verify an isolated Condense deployment. The [v3.1 release](https://github.com/benjaden77/fleetguard-condense-mvp/tree/v3.1) remains available.
 
 ## Run the demo
 

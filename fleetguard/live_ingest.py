@@ -55,6 +55,8 @@ class LiveIngest:
             event = normalize_event(record)
             if event is None:
                 return 400, {"error": "The telemetry record contains invalid fields.", "invalidIndex": index}
+            if event.get("runId"):
+                event["receivedAt"] = timestamp_now()
             events.append(event)
 
         content = "".join(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n" for event in events).encode("utf-8")

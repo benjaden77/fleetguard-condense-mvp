@@ -387,7 +387,7 @@ export function createFleetMonitor({ inspector, trends, onSelect }) {
 
   async function loadCharts(reset = false) {
     if (!(view === 'operations' || (view === 'overview' && glance.open)) || !activeVehicle || !stopTime) return;
-    const serverTime = Date.parse(fleet?.serverTime);
+    const serverTime = Date.parse(fleet?.simulationTime ?? fleet?.serverTime);
     if (!Number.isFinite(serverTime)) return;
     if (!reset && (controller || performance.now() < nextFetch)) return;
     if (reset && controller) controller.abort();
@@ -465,7 +465,7 @@ export function createFleetMonitor({ inspector, trends, onSelect }) {
       fleet = snapshot;
       failed = fetchFailed;
       const vehicles = fleet?.vehicles ?? [];
-      const serverTime = Date.parse(fleet?.serverTime);
+      const serverTime = Date.parse(fleet?.simulationTime ?? fleet?.serverTime);
       if (Number.isFinite(serverTime)) stopTime = serverTime;
       setOptions(detailsSelect, vehicles);
       setOptions(trendSelect, vehicles);

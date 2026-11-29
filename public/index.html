@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="./vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./optimization-v31.css">
+  <link rel="stylesheet" href="./simulation.css">
   <link rel="stylesheet" href="./fleet-monitor.css">
   <script src="./vendor/leaflet/leaflet.js"></script>
   <script src="./app.js" type="module"></script>
@@ -33,6 +34,7 @@
     <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 5v5h5"/><path d="M4 10a8 8 0 1 1 1 7"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-dispatch" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-12 5 2 2 4-4"/></symbol>
+    <symbol id="i-simulation" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 13h3l2-4 2 7 2-3h1"/></symbol>
     <symbol id="i-fuel" viewBox="0 0 24 24"><path d="M4 21V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v16M3 21h13M4 10h11m0 2h2a2 2 0 0 1 2 2v3a1 1 0 0 0 2 0V8l-3-3"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19L12 4Zm0 6v4m0 2.5v.5"/></symbol>
     <symbol id="i-risk" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 2.6 7.8 7 10 4.4-2.2 7-5.4 7-10V6l-7-3Zm0 5v6m0 2v.5"/></symbol>
@@ -44,7 +46,10 @@
       <span><strong>FleetGuard</strong><small>Fleet control center</small></span>
     </a>
     <nav class="sidebar-nav" aria-label="Workspace navigation">
-      <a class="nav-link active" href="#optimization" aria-current="location">
+      <a class="nav-link active" href="#simulation" aria-current="location" title="Simulation">
+        <svg class="icon"><use href="#i-simulation"></use></svg><span>Simulation</span>
+      </a>
+      <a class="nav-link" href="#optimization">
         <svg class="icon"><use href="#i-route"></use></svg><span>Optimization</span>
       </a>
       <a class="nav-link" href="#overview">
@@ -67,7 +72,106 @@
   </aside>
 
   <main class="workspace">
-    <div class="planning-dashboard" id="optimization">
+    <section class="simulation-workspace" id="simulation" aria-labelledby="simulation-title">
+      <header class="simulation-header">
+        <div>
+          <h1 id="simulation-title">Simulation decision center</h1>
+          <p id="simulation-status" role="status">Loading the simulation.</p>
+          <p id="simulation-source" hidden></p>
+        </div>
+        <div class="simulation-actions">
+          <a href="#optimization" class="button neutral">Open optimization</a>
+          <button type="button" id="simulation-refresh" class="button neutral">Refresh</button>
+          <button type="button" id="simulation-lock" class="button neutral" hidden>Lock simulation</button>
+          <button type="button" id="simulation-create" class="button primary" hidden>New order</button>
+        </div>
+      </header>
+      <form id="simulation-auth" class="panel simulation-auth" hidden>
+        <label>Planning access token<input id="simulation-token" type="password" required autocomplete="off" spellcheck="false"></label>
+        <button type="submit" class="button primary">Unlock simulation</button>
+        <p>The token remains in this page session.</p>
+      </form>
+      <div id="simulation-content" hidden>
+        <div class="simulation-clock-bar">
+          <dl id="simulation-clock" class="simulation-clock"></dl>
+          <form id="simulation-clock-form" class="simulation-actions" hidden>
+            <label>Clock speed<select name="speed"><option value="1">1×</option><option value="5">5×</option><option value="10">10×</option><option value="30">30×</option><option value="60">60×</option></select></label>
+            <button type="button" id="simulation-pause" class="button neutral">Pause</button>
+            <button type="button" id="simulation-step" class="button neutral">Advance 5 min</button>
+          </form>
+        </div>
+        <p id="simulation-feedback" class="simulation-feedback" role="status" hidden></p>
+        <dl id="simulation-kpis" class="simulation-kpis" aria-label="Execution indicators"></dl>
+        <div class="simulation-main">
+          <section class="panel simulation-map-card" aria-labelledby="simulation-map-title">
+            <header class="panel-header">
+              <div><h2 id="simulation-map-title">Order route</h2><p id="simulation-map-description"></p></div>
+              <div class="simulation-actions">
+                <label>Map view<select id="simulation-map-mode"><option value="order">Selected order</option><option value="fleet">Full fleet</option></select></label>
+                <button type="button" id="simulation-map-fit" class="button neutral">Fit map</button>
+              </div>
+            </header>
+            <div id="simulation-map" class="simulation-map" role="region" aria-label="Execution map"></div>
+            <div class="simulation-map-footer">
+              <ul class="simulation-legend" id="simulation-map-legend"></ul>
+              <p id="simulation-map-message" role="status" hidden></p>
+            </div>
+          </section>
+          <section class="panel simulation-order-card" aria-labelledby="simulation-order-title">
+            <header class="panel-header">
+              <div><h2 id="simulation-order-title">Order execution</h2><p id="simulation-order-path"></p></div>
+              <label>Order<select id="simulation-order-selector" aria-label="Select execution order"></select></label>
+            </header>
+            <dl id="simulation-order-summary" class="simulation-order-summary"></dl>
+            <div id="simulation-milestones" class="simulation-table-wrap"></div>
+            <p id="simulation-order-empty" class="simulation-empty" hidden></p>
+          </section>
+        </div>
+        <section class="panel simulation-orders" aria-labelledby="simulation-orders-title">
+          <header class="panel-header"><div><h2 id="simulation-orders-title">Orders</h2><p>Forecasts reflect the latest plan. Actual times come from execution events.</p></div></header>
+          <div id="simulation-order-table" class="simulation-table-wrap"></div>
+        </section>
+        <div class="simulation-secondary">
+          <section class="panel simulation-decisions" aria-labelledby="simulation-decisions-title">
+            <header class="panel-header"><div><h2 id="simulation-decisions-title">Decision and alert log</h2><p id="simulation-revision"></p></div></header>
+            <ol id="simulation-events" class="simulation-events"></ol>
+            <p id="simulation-events-empty" class="simulation-empty" hidden>No decisions or alerts recorded yet.</p>
+          </section>
+          <section class="panel simulation-controls" id="simulation-controls" aria-labelledby="simulation-controls-title" hidden>
+            <header class="panel-header"><div><h2 id="simulation-controls-title">Scenario controls</h2><p>Apply an event to this simulation run.</p></div></header>
+            <form id="simulation-event-form">
+              <label>Event<select name="type" required>
+                <option value="fuel">Change vehicle fuel</option><option value="availability">Change vehicle availability</option>
+                <option value="route">Block or reopen a route</option><option value="dock">Delay a dock</option>
+              </select></label>
+              <div id="simulation-event-fields" class="simulation-form-fields"></div>
+              <button type="submit" id="simulation-event-submit" class="button primary">Apply event</button>
+            </form>
+          </section>
+        </div>
+      </div>
+      <dialog id="simulation-order-dialog" class="simulation-dialog" aria-labelledby="simulation-order-dialog-title">
+        <header class="simulation-actions"><h2 id="simulation-order-dialog-title">New order</h2><button type="button" id="simulation-order-close" class="button neutral">Close</button></header>
+        <form id="simulation-order-form">
+          <div id="simulation-order-fields" class="simulation-form-fields">
+            <label>Order ID<input name="id" required maxLength="100" pattern="[A-Za-z0-9_.:\-]+"></label>
+            <label>Cargo weight (kg)<input name="cargoKg" type="number" min="1" max="50000" step="any" required></label>
+            <label>Origin<select name="originId" required></select></label>
+            <label>Destination<select name="destinationId" required></select></label>
+            <label>Transfer hub<select name="hubId"></select></label>
+            <label>Inbound vehicle<select name="inboundVehicleId"></select></label>
+            <label>Release time<input name="releaseAt" type="datetime-local" required></label>
+            <label>Delivery deadline<input name="deadlineAt" type="datetime-local" required></label>
+            <label>Priority<input name="priority" type="number" min="1" max="10" step="1" value="1" required></label>
+            <label class="simulation-checkbox"><input name="requiresTransfer" type="checkbox">Require a transfer</label>
+          </div>
+          <label id="simulation-cancel-reason" hidden>Cancellation reason<textarea name="reason" rows="3" maxlength="240"></textarea></label>
+          <p id="simulation-order-error" class="simulation-feedback" role="status" hidden></p>
+          <button type="submit" id="simulation-order-submit" class="button primary">Create order</button>
+        </form>
+      </dialog>
+    </section>
+    <div class="planning-dashboard" id="optimization" hidden>
       <header class="planning-header">
         <div>
           <h1>Intermodal optimization</h1>
