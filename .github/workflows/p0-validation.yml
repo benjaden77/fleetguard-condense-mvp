@@ -6,6 +6,7 @@ on:
       - v2.0
       - v2.1
       - v3.0
+      - v3.1
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,13 @@ jobs:
       - run: python -m pip install -r condense/requirements.txt
       - run: python -m unittest discover -s tests -v
       - run: python -m scripts.validate_p0 --vehicles 1000 --samples 20
-      - run: node --check public/app.js && node --check public/intelligence.js && node --check public/dispatch.js && node --check public/optimization.js
+      - name: Check dashboard modules
+        run: for asset in public/*.js; do node --check "$asset" || exit 1; done
+      - name: Check English application source
+        run: |
+          if git grep -nP '\p{Han}' -- '*.py' 'public/*.js' 'public/*.html' 'public/*.css' 'fleetguard/*.json' ':!public/vendor'; then
+            exit 1
+          fi
       - run: python -m scripts.benchmark --json
       - run: python -m scripts.verify_optimization_stream
       - run: docker build -f condense/Dockerfile -t fleetguard-transform:validation .
