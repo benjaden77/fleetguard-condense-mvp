@@ -9,6 +9,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 DISPATCH_READ_PATH = "/api/dispatch"
+OPTIMIZATION_PATH = "/api/optimization"
+OPTIMIZATION_EVENTS = "/api/optimization/events"
 MAX_DISPATCH_JSON_BYTES = 16 * 1024
 _ALERT_PATH = re.compile(r"/api/dispatch/alerts/[A-Za-z0-9_-]{1,64}")
 
@@ -78,8 +80,8 @@ def forward_dispatch(handler, base, target, *, timeout):
         handler.close_connection = True
         return _error(400, "派单请求路径无效")
     if not (
-        (handler.command == "GET" and target.path == DISPATCH_READ_PATH)
-        or (handler.command == "POST" and is_dispatch_write(target.path))
+        (handler.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH})
+        or (handler.command == "POST" and (is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS))
     ):
         return _error(405, "不支持此派单请求")
 

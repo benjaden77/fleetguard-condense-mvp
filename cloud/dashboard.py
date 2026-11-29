@@ -17,7 +17,8 @@ from urllib.parse import urlsplit, unquote
 
 from confluent_kafka import Consumer, KafkaException
 
-from fleetguard.dispatch_proxy import DISPATCH_READ_PATH, forward_dispatch, is_dispatch_write
+from fleetguard.dispatch_proxy import (DISPATCH_READ_PATH, OPTIMIZATION_EVENTS, OPTIMIZATION_PATH,
+                                       forward_dispatch, is_dispatch_write)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -25,6 +26,7 @@ PUBLIC = (ROOT / "public").resolve()
 
 BACKEND = "http://127.0.0.1:3000"
 INGEST_URL = BACKEND + "/api/telemetry"
+OPTIMIZATION_INGEST_URL = BACKEND + "/api/optimization/result"
 
 STOP = threading.Event()
 
@@ -69,7 +71,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         path = unquote(target.path)
 
-        if self.command == "GET" and target.path == DISPATCH_READ_PATH:
+        if self.command == "GET" and target.path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
             return self.serve_dispatch(target)
 
         if path == "/healthz":
@@ -162,7 +164,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         target = urlsplit(self.path)
-        if is_dispatch_write(target.path):
+        if is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS:
             return self.serve_dispatch(target)
         self.send_error(405)
 
@@ -174,6 +176,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 def start_backend(token):
 
     env = os.environ.copy()
+    if env.get("KAFKA_OPTIMIZATION_RESULT_TOPIC", "").strip():
+        env["FLEET_OPTIMIZATION_MODE"] = "remote"
     dispatch_token = env.get("FLEET_DISPATCH_TOKEN", "").strip()
     env["FLEET_DISPATCH_ENABLED"] = env.get("FLEET_DISPATCH_ENABLED", "1") if dispatch_token else "0"
 
@@ -278,7 +282,7 @@ def make_consumer():
     })
 
 
-def forward_event(event, token):
+def forward_event(event, token, *, url=INGEST_URL):
 
     body = json.dumps(
         event,
@@ -287,7 +291,7 @@ def forward_event(event, token):
     ).encode("utf-8")
 
     request = urllib.request.Request(
-        INGEST_URL,
+        url,
         data=body,
         headers={
             "Content-Type": "application/json",
@@ -325,6 +329,10 @@ def commit_message(consumer, message):
 def consume(consumer, process, token):
 
     topic = required("KAFKA_INPUT_TOPIC")
+    plan_topic = os.environ.get("KAFKA_OPTIMIZATION_RESULT_TOPIC", "").strip()
+    if plan_topic == topic:
+        raise RuntimeError("Optimization result and telemetry topics must be distinct")
+    topics = [topic, plan_topic] if plan_topic else [topic]
 
     def on_assign(client, partitions):
         print(
@@ -333,11 +341,11 @@ def consume(consumer, process, token):
         )
 
     consumer.subscribe(
-        [topic],
+        topics,
         on_assign=on_assign,
     )
 
-    print(f"DASHBOARD_SUBSCRIBED | topic={topic}", flush=True)
+    print(f"DASHBOARD_SUBSCRIBED | topics={len(topics)}", flush=True)
 
     received = 0
     skipped = 0
@@ -360,11 +368,15 @@ def consume(consumer, process, token):
                 message.value().decode("utf-8")
             )
 
-            valid = (
-                isinstance(event, dict)
-                and isinstance(event.get("vehicleId"), str)
-                and isinstance(event.get("timestamp"), str)
-            )
+            plan_result = bool(plan_topic and message.topic() == plan_topic)
+            if plan_result:
+                valid = (
+                    isinstance(event, dict) and event.get("event_type") == "optimization_result"
+                    and isinstance(event.get("snapshot"), dict)
+                )
+            else:
+                valid = (isinstance(event, dict) and isinstance(event.get("vehicleId"), str)
+                         and isinstance(event.get("timestamp"), str))
 
         except (ValueError, TypeError, AttributeError):
             valid = False
@@ -384,7 +396,7 @@ def consume(consumer, process, token):
             continue
 
         # Commit only after the dashboard accepts the event.
-        forward_event(event, token)
+        forward_event(event, token, url=OPTIMIZATION_INGEST_URL if plan_result else INGEST_URL)
         commit_message(consumer, message)
 
         received += 1

@@ -11,8 +11,9 @@ def public_point(point):
 
 
 class DashboardIntelligence:
-    def __init__(self, options, *, collect_dispatch=False):
+    def __init__(self, options, *, collect_dispatch=False, planning=None):
         self._options = options
+        self._planning = planning
         self._lock = Lock()
         self._snapshot = None
         self._events = ()
@@ -34,6 +35,8 @@ class DashboardIntelligence:
             for event in ordered[len(self._events):]:
                 point = public_point(event)
                 quality, events = self._engine.observe(point)
+                if self._planning is not None:
+                    self._planning.observe(point, quality)
                 if self._dispatch_events is not None:
                     self._dispatch_events.extend(
                         event for event in events if event["type"] in {"geofence_enter", "geofence_exit"}

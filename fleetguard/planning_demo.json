@@ -135,7 +135,7 @@
       "outboundVehicleId": "TRUCK_005",
       "cargoKg": 8000,
       "releaseAt": 0,
-      "deadlineAt": 165,
+      "deadlineAt": 161,
       "priority": 1,
       "requiresTransfer": true
     },
@@ -477,7 +477,6 @@
     },
     "minReplanSeconds": 45,
     "improvementThreshold": 0.5,
-    "etaChangeMinutes": 2,
-    "telemetryFreshSeconds": 60
+    "etaChangeMinutes": 2
   }
 }

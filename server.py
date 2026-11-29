@@ -12,9 +12,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from fleetguard.dashboard import DashboardIntelligence, public_point
 from fleetguard.demo import DemoSource
 from fleetguard.dispatch import DispatchError, DispatchStore
-from fleetguard.dispatch_proxy import DISPATCH_READ_PATH, MAX_DISPATCH_JSON_BYTES
+from fleetguard.dispatch_proxy import DISPATCH_READ_PATH, MAX_DISPATCH_JSON_BYTES, OPTIMIZATION_PATH, OPTIMIZATION_EVENTS
 from fleetguard.live_ingest import MAX_REQUEST_BYTES, LiveIngest, timestamp_now, valid_token
 from fleetguard.log_source import LogSource
+from fleetguard.planning import PlanningError, RemotePlanning, planning_from_env
 from fleetguard.settings import intelligence_options
 from fleetguard.telemetry import iso_timestamp, parse_timestamp
 
@@ -32,6 +33,8 @@ ASSETS = {
     "/intelligence.js": ("intelligence.js", "text/javascript; charset=utf-8"),
 
     "/dispatch.js": ("dispatch.js", "text/javascript; charset=utf-8"),
+
+    "/optimization.js": ("optimization.js", "text/javascript; charset=utf-8"),
 
     "/gps-map.js": ("gps-map.js", "text/javascript; charset=utf-8"),
 
@@ -90,7 +93,7 @@ class FleetHandler(BaseHTTPRequestHandler):
     def safe_request(self, handler):
         try:
             handler(urlsplit(self.path))
-        except (RequestError, DispatchError) as error:
+        except (RequestError, DispatchError, PlanningError) as error:
             self.close_connection = True
             self.send_json(error.status, {"error": str(error)})
         except (BrokenPipeError, ConnectionResetError):
@@ -109,6 +112,9 @@ class FleetHandler(BaseHTTPRequestHandler):
     def get_route(self, url):
         if url.path == "/api/fleet":
             return self.send_json(200, self.server.fleet_response())
+
+        if url.path == OPTIMIZATION_PATH:
+            return self.send_optimization()
 
         if url.path == DISPATCH_READ_PATH:
             if url.query:
@@ -154,6 +160,10 @@ class FleetHandler(BaseHTTPRequestHandler):
         return self.send_json(200, {"vehicleId": vehicle_id, "points": in_range})
 
     def post_route(self, url):
+        if url.path == OPTIMIZATION_EVENTS:
+            return self.post_optimization()
+        if url.path == "/api/optimization/result":
+            return self.accept_optimization_result()
         alert_route = DISPATCH_ALERT.fullmatch(url.path)
         if url.path == DISPATCH_TASKS or alert_route:
             if url.query:
@@ -171,10 +181,10 @@ class FleetHandler(BaseHTTPRequestHandler):
         status, result = ingest.receive(payload)
         return self.send_json(status, result)
 
-    def authorized_dispatch(self):
+    def authorized_panel(self, credential):
         authorization = self.headers.get("Authorization", "")
-        if self.server.dispatch_auth is not None:
-            return hmac.compare_digest(authorization.encode("latin-1"), self.server.dispatch_auth)
+        if credential is not None:
+            return hmac.compare_digest(authorization.encode("latin-1"), credential)
 
         host = self.headers.get("Host", "")
         if not re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1)(?::[0-9]{1,5})?", host, re.I):
@@ -185,7 +195,7 @@ class FleetHandler(BaseHTTPRequestHandler):
     def send_dispatch(self):
         enabled = self.server.dispatch is not None
         requires_token = enabled and self.server.dispatch_auth is not None
-        authorized = enabled and self.authorized_dispatch()
+        authorized = enabled and self.authorized_panel(self.server.dispatch_auth)
         flags = {"enabled": enabled, "canWrite": authorized, "requiresToken": requires_token, "locked": enabled and not authorized}
         if not authorized:
             return self.send_json(200, {**flags, "tasks": [], "alerts": [], "metrics": {}})
@@ -194,7 +204,7 @@ class FleetHandler(BaseHTTPRequestHandler):
     def post_dispatch(self, alert_id):
         if self.server.dispatch is None:
             raise RequestError(404, "調度功能尚未啟用")
-        if not self.authorized_dispatch():
+        if not self.authorized_panel(self.server.dispatch_auth):
             raise RequestError(401, "調度憑證無效或請求來源不受信任")
         payload = self.read_json(MAX_DISPATCH_JSON_BYTES)
         if alert_id is not None:
@@ -202,6 +212,34 @@ class FleetHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {"alert": alert})
         task = self.server.dispatch_operation(payload)
         return self.send_json(201, {"task": task})
+
+    def send_optimization(self):
+        planner = self.server.planning
+        authorized = planner is not None and self.authorized_panel(self.server.planning_auth)
+        flags = {
+            "enabled": planner is not None,
+            "canWrite": authorized and not isinstance(planner, RemotePlanning),
+            "requiresToken": planner is not None and self.server.planning_auth is not None,
+            "locked": planner is not None and not authorized,
+        }
+        return self.send_json(200, {**(planner.view() if authorized else {}), **flags})
+
+    def post_optimization(self):
+        planner = self.server.planning
+        if planner is None or isinstance(planner, RemotePlanning):
+            raise RequestError(405, "此连接仅显示优化结果")
+        if not self.authorized_panel(self.server.planning_auth):
+            raise RequestError(401, "规划访问凭证无效或请求来源不受信任")
+        return self.send_json(200, planner.apply(self.read_json(MAX_DISPATCH_JSON_BYTES)))
+
+    def accept_optimization_result(self):
+        planner = self.server.planning
+        if not isinstance(planner, RemotePlanning) or self.server.ingest is None:
+            raise RequestError(404, "优化结果接入未启用")
+        if not self.server.ingest.authorized(self.headers.get("Authorization", "")):
+            raise RequestError(401, "优化结果接入凭证无效")
+        planner.accept(self.read_json(1024 * 1024))
+        return self.send_json(202, {"accepted": True})
 
     def read_json(self, maximum=MAX_REQUEST_BYTES):
         if self.headers.get_content_type() != "application/json":
@@ -262,16 +300,21 @@ _READ_DISPATCH = object()
 
 class FleetServer(ThreadingHTTPServer):
     def __init__(self, port=0, *, mode="demo", log_dir="logs", refresh_ms=3000, stale_ms=30000,
-                 ingest_token=None, rule_config=None, dispatch_path=None, dispatch_token=None):
+                 ingest_token=None, rule_config=None, dispatch_path=None, dispatch_token=None,
+                 planning=None, planning_token=None):
         if dispatch_token is not None and not valid_token(dispatch_token):
             raise ValueError("FLEET_DISPATCH_TOKEN must contain at least 24 visible ASCII characters")
+        if planning_token is not None and not valid_token(planning_token):
+            raise ValueError("FLEET_OPTIMIZATION_TOKEN must contain at least 24 visible ASCII characters")
+        self.planning = planning
+        self.planning_auth = f"Bearer {planning_token}".encode("ascii") if planning_token is not None else None
         self.mode = mode
         self.refresh_ms = refresh_ms
         self.stale_ms = stale_ms
         options = intelligence_options(rule_config, offline_seconds=stale_ms / 1000)
         if mode == "demo" and rule_config is None and dispatch_path is not None:
             options["zones"] = _DEMO_ZONES
-        self.intelligence = DashboardIntelligence(options, collect_dispatch=dispatch_path is not None)
+        self.intelligence = DashboardIntelligence(options, collect_dispatch=dispatch_path is not None, planning=planning)
         self.ingest = LiveIngest(log_dir, ingest_token) if mode == "live" else None
         self.source = DemoSource(stale_ms=stale_ms) if mode == "demo" else LogSource(log_dir, refresh_ms)
         self.dispatch = None
@@ -407,6 +450,8 @@ def main():
         rule_config=os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON"),
         dispatch_path=dispatch_path if enabled else None,
         dispatch_token=dispatch_token if enabled else None,
+        planning=planning_from_env(default_mode="demo" if mode == "demo" else "off"),
+        planning_token=os.environ.get("FLEET_OPTIMIZATION_TOKEN") or None,
     ) as app:
         print(f"FleetGuard ({mode}): http://127.0.0.1:{app.server_port}", flush=True)
         if mode != "demo":

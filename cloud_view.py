@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 from fleetguard.dispatch_proxy import (
     DISPATCH_READ_PATH,
+    OPTIMIZATION_EVENTS,
+    OPTIMIZATION_PATH,
     forward_dispatch,
     is_dispatch_write,
     is_https_dispatch_base,
@@ -87,7 +89,7 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
         target = urlsplit(self.path)
         path = target.path
 
-        if path == DISPATCH_READ_PATH:
+        if path in {DISPATCH_READ_PATH, OPTIMIZATION_PATH}:
             return self.serve_dispatch(target)
 
         # Local service health check.
@@ -172,7 +174,7 @@ class FleetGuardHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         target = urlsplit(self.path)
-        if is_dispatch_write(target.path):
+        if is_dispatch_write(target.path) or target.path == OPTIMIZATION_EVENTS:
             return self.serve_dispatch(target)
         self.send_json(405, {
             "error": "Read-only visualization service",

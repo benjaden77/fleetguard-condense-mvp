@@ -10,8 +10,10 @@ from time import monotonic, time
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
+from condense.planning_stream import PlanningStream
 from condense.routing import Destinations, invalid_route, telemetry_routes, timer_route
 from fleetguard.intelligence import FleetIntelligence
+from fleetguard.planning import PlanningError, RemotePlanning, planning_from_env
 from fleetguard.settings import intelligence_options
 from fleetguard.telemetry import normalize_event
 
@@ -104,8 +106,23 @@ def run():
         quality=kafka_topic("KAFKA_QUALITY_TOPIC", optional=True),
         rejected=kafka_topic("KAFKA_REJECTED_TOPIC", optional=True),
     )
+    business_topic = kafka_topic("KAFKA_OPTIMIZATION_EVENT_TOPIC", optional=True)
+    optimization_topic = kafka_topic("KAFKA_OPTIMIZATION_RESULT_TOPIC", optional=True)
+    if bool(business_topic) != bool(optimization_topic):
+        raise WorkerError("Set both optimization input and result topics.")
+    stream = None
+    if business_topic:
+        try:
+            planner = planning_from_env()
+            if planner is None or isinstance(planner, RemotePlanning):
+                raise PlanningError("Worker optimization mode must be demo or live.")
+            stream = PlanningStream(planner, optimization_topic)
+        except (PlanningError, OSError, ValueError) as error:
+            raise WorkerError(str(error)) from None
+
     topics = [topic for topic in (source, destinations.telemetry, destinations.events,
-                                  destinations.quality, destinations.rejected) if topic is not None]
+                                  destinations.quality, destinations.rejected, business_topic, optimization_topic)
+              if topic is not None]
     if len(topics) != len(set(topics)):
         raise WorkerError("Kafka input and each output topic must be distinct.")
     offset_reset = os.environ.get("KAFKA_OFFSET_RESET", "latest").strip().lower()
@@ -116,7 +133,7 @@ def run():
     if intelligence_flag not in {"0", "1"}:
         raise WorkerError("FLEET_INTELLIGENCE_ENABLED must be 0 or 1.")
     intelligence = None
-    if intelligence_flag == "1":
+    if intelligence_flag == "1" or stream is not None:
         try:
             intelligence = FleetIntelligence(**intelligence_options(os.environ.get("FLEET_INTELLIGENCE_CONFIG_JSON")))
         except ValueError as error:
@@ -150,7 +167,7 @@ def run():
             "acks": "all",
             "message.timeout.ms": 10000,
         })
-        consumer.subscribe([source])
+        consumer.subscribe([source, business_topic] if business_topic else [source])
         print("FleetGuard transform subscribed; waiting for telemetry.", flush=True)
 
         routed = 0
@@ -171,11 +188,21 @@ def run():
             if message.error() is not None:
                 raise KafkaException(message.error())
 
-            event = telemetry_from(message.value())
-            if event is None:
-                routes = invalid_route(destinations, message.topic(), message.partition(), message.offset())
+            if business_topic and message.topic() == business_topic:
+                try:
+                    routes = (stream.business(message.value()),)
+                    event = True
+                except PlanningError:
+                    routes = invalid_route(destinations, message.topic(), message.partition(), message.offset())
+                    event = None
             else:
-                routes = telemetry_routes(event, destinations, intelligence)
+                event = telemetry_from(message.value())
+                if event is None:
+                    routes = invalid_route(destinations, message.topic(), message.partition(), message.offset())
+                else:
+                    def observe(telemetry, quality):
+                        return stream.observe(telemetry, quality, tick_at)
+                    routes = telemetry_routes(event, destinations, intelligence, observe=observe if stream else None)
             for route in routes:
                 publish_event(producer, *route)
 

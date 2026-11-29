@@ -11,7 +11,7 @@ class Destinations:
     rejected: str | None = None
 
 
-def telemetry_routes(telemetry, destinations, intelligence=None):
+def telemetry_routes(telemetry, destinations, intelligence=None, *, observe=None):
     key = telemetry["vehicleId"].encode("utf-8")
     if intelligence is None:
         yield destinations.telemetry, key, telemetry
@@ -31,6 +31,8 @@ def telemetry_routes(telemetry, destinations, intelligence=None):
         }
     for event in events:
         yield from timer_route(event, destinations)
+    if observe is not None and (optimization := observe(telemetry, quality)) is not None:
+        yield optimization
 
 
 def invalid_route(destinations, source, partition, offset):
