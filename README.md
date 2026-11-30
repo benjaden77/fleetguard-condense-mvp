@@ -1,12 +1,12 @@
 # FleetGuard v3.2
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[Project PDF](docs/submission/project-description.pdf) · [Validation PDF](docs/submission/validation-results.pdf) · [Submission checklist](docs/submission/REVIEW-CHECKLIST.md)
+[Portfolio case study (Traditional Chinese)](https://tods-notes.netlify.app/projects/fleetguard/) · [Project PDF](docs/submission/project-description.pdf) · [Validation PDF](docs/submission/validation-results.pdf) · [Submission checklist](docs/submission/REVIEW-CHECKLIST.md)
 
 ## Overview
 
-FleetGuard is a fleet management and tracking system for dispatchers who coordinate multi-leg deliveries. A single simulated fleet connects GPS and fuel telemetry, joint routing and scheduling, and observed order execution. The v3.2 submission scenario includes **5 trucks, 8 sites, and 2 orders**. [Project brief](docs/submission/PROJECT.md)
+Built for the **Fleet Management and Tracking** challenge at CONFIGURE 2026, FleetGuard helps dispatchers coordinate multi-leg deliveries. A single simulated fleet connects GPS and fuel telemetry, joint routing and scheduling, and observed order execution. The v3.2 submission scenario includes **5 trucks, 8 sites, and 2 orders**. [Project brief](docs/submission/PROJECT.md)
 
 ## Problem
 

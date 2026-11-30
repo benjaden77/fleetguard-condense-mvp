@@ -1,12 +1,12 @@
 # FleetGuard v3.2
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md)
 
-[项目 PDF](docs/submission/project-description.pdf) · [验收 PDF](docs/submission/validation-results.pdf) · [提交清单](docs/submission/REVIEW-CHECKLIST.md)
+[个人网站项目介绍（繁体中文）](https://tods-notes.netlify.app/projects/fleetguard/) · [项目 PDF](docs/submission/project-description.pdf) · [验收 PDF](docs/submission/validation-results.pdf) · [提交清单](docs/submission/REVIEW-CHECKLIST.md)
 
 ## 项目概览
 
-FleetGuard 面向管理多段运输的车队调度员，将车辆定位与燃油遥测、联合规划和订单执行放在同一工作台。v3.2 参赛场景包含 **5 辆模拟卡车、8 个站点和 2 个订单**。 [项目简介](docs/submission/PROJECT.md)
+FleetGuard 是为 CONFIGURE 2026 黑客松 **Fleet Management and Tracking（车队管理与追踪）** 赛题开发的调度系统。它将车辆定位与燃油遥测、联合规划和订单执行放在同一工作台，协助调度员安排多段运输。v3.2 参赛场景包含 **5 辆模拟卡车、8 个站点和 2 个订单**。 [项目简介](docs/submission/PROJECT.md)
 
 ## 要解决的问题
 
